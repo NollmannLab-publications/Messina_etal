@@ -1,0 +1,45 @@
+## Indicate the root folder where the pyHiM analysis was run as well as the two cell types that will be compared
+## -------------------------------------------------------------------------------------------------------------
+root_folder : "/mnt/grey/DATA/users/JB/Topic_analysis/2025_FOF_format"
+#conditions_dict :
+#   'condition_1_data': "Pancreas_ND_endocrine"
+#   'condition_1_tag': "beta_ND"
+#   'condition_2_data': "Pancreas_HFD_endocrine"
+#   'condition_2_tag': "beta_HFD"
+
+conditions_dict :
+    'condition_1_data': "Pancreas_ND_exocrine"
+    'condition_1_tag': "exo_ND"
+    'condition_2_data': "Pancreas_ND_endocrine"
+    'condition_2_tag': "beta_ND"
+
+library_dataset : "Pdx1LR_ND_mouse_pancreas_exocrine"
+
+## Indicate the folders where the results will be saved
+## ----------------------------------------------------
+dest_folder : "Pdx1LR_ND_mouse_pancreas_exo_endo/Additional_analysis/compare_exocrine_vs_beta"
+#dest_folder : "Pdx1LR_ND_mouse_pancreas_exo_endo/Additional_analysis/compare_ND_HFD"
+
+## Indicate the reference LDA decomposition and the parameters to filter the contact maps
+## --------------------------------------------------------------------------------------
+selected_decomposition : "Pdx1LR_ND_mouse_pancreas_exo_endo/Additional_analysis/reference_data_for_comparison"
+locus_description_file : "/home/jb/Repositories/lab_scripts/simulations/topic_decomposition/Analysis_revision_Messina_et_al/locus_pdx1_LR.json"
+contact_threshold : 100  # in nm
+min_efficiency : 0.50
+max_contact_frequency : 0.4
+
+## Indicate the umap parameters
+## ----------------------------
+n_umap_components : 2
+umap_folder : "Pdx1LR_ND_mouse_pancreas_exo_endo/Additional_analysis/umap_trainings"
+umap_embeddings_folder : "Pdx1LR_ND_mouse_pancreas_exo_endo/Additional_analysis/embeddings_for_paper"
+min_dist : 0.3
+metric : "cosine"
+n_neighbors : 50
+random_seed : 25
+
+## Indicate the parameters to process the umap 2D histogram
+## --------------------------------------------------------
+gridsize : 15
+min_ratio : 0
+n_bootstrapping : 1000
