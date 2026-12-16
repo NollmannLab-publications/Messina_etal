@@ -9,6 +9,8 @@ import pandas as pd
 
 from reviewer_2_5_umap import CELL_TYPES, POPULATIONS, file_hash, load_contacts, load_population, scan_contacts
 from diagnose_umap import collect_quality
+from reviewer_2_5_umap import match_coverage, validate_saved_rows
+from region_maps import summarize_region, save_region_atlas, load_saved_run
 
 
 class InputFormatsTest(unittest.TestCase):
@@ -139,6 +141,9 @@ class InputFormatsTest(unittest.TestCase):
                                      distance_unit="um", contact_threshold_nm=100)))
         pd.concat(frames).to_csv(run / "trace_assignments.csv", index=False)
         (run / "run_metadata.json").write_text(json.dumps({"populations": metadata}))
+        vectors, assignment = load_saved_run(self.directory, run)
+        self.assertEqual(len(vectors), 10)
+        np.testing.assert_array_equal(assignment.contact_row, np.tile(rows, 2))
         frame, retention, _ = collect_quality(self.directory, run)
         self.assertEqual(len(frame), 10)
         self.assertTrue((frame.identical_pattern_count == 10).all())
@@ -148,6 +153,46 @@ class InputFormatsTest(unittest.TestCase):
         np.save(path, distances + 1)
         with self.assertRaisesRegex(ValueError, "input hash"):
             collect_quality(self.directory, run)
+
+    def test_exact_coverage_matching(self):
+        raw, quality = [], []
+        for k, counts in enumerate(([13]*5+[25]*5, [13]*3+[25]*4+[20]*2)):
+            rows = np.arange(len(counts))*2
+            contacts = np.ones((len(rows), 3), dtype=np.uint8)
+            raw.append((contacts, rows.astype(str), rows, dict(population=POPULATIONS[k]), None))
+            n = np.asarray(counts)
+            quality.append(dict(n_detected_barcodes=n, n_observed_pairs=n*(n-1)//2))
+        matched, table = match_coverage(raw, quality, 25)
+        repeated, _ = match_coverage(raw, quality, 25)
+        self.assertEqual(table.retained_per_population.sum(), 7)
+        for k, (data, replay) in enumerate(zip(matched, repeated)):
+            self.assertEqual(len(data[2]), 7)
+            np.testing.assert_array_equal(data[2], replay[2])
+            positions = validate_saved_rows(data[2][::-1], raw[k][2], data[3])
+            np.testing.assert_array_equal(raw[k][2][positions], data[2][::-1])
+            wrong = data[2].copy()
+            wrong[0] = next(x for x in raw[k][2] if x not in wrong)
+            with self.assertRaisesRegex(ValueError, "recorded"):
+                validate_saved_rows(wrong, raw[k][2], data[3])
+
+    def test_region_condition_maps(self):
+        contacts = np.array([[1,0,0],[1,1,0],[0,1,0],[0,0,1],[0,0,1]], dtype=np.uint8)
+        frame = pd.DataFrame(dict(cell_type=["Exocrine","Exocrine","Beta","Beta","Beta"],
+                     Raw_contacts_region=[1,1,1,-1,-1],
+                     Raw_contacts_umap1=[0,.1,.2,2,2.1], Raw_contacts_umap2=[0,.1,.2,2,2.1]))
+        maps, counts = summarize_region(contacts, frame, "Raw_contacts_region", 1)
+        np.testing.assert_array_equal(maps["Exocrine"], [1,.5,0])
+        np.testing.assert_array_equal(maps["Beta"], [0,1,0])
+        np.testing.assert_array_equal(maps["Exocrine_minus_Beta"], [1,-.5,0])
+        self.assertAlmostEqual(counts["Exocrine"][2], 1/np.sqrt(2))
+        output = self.directory / "atlas"
+        save_region_atlas(contacts, frame, output)
+        with np.load(output / "region_contact_maps_by_condition.npz") as arrays:
+            self.assertEqual(len(arrays.files),8)
+            self.assertTrue(np.isnan(arrays["Raw_contacts_-1_Exocrine"][0,1]))
+        summary = pd.read_csv(output / "region_contact_maps_by_condition.csv")
+        self.assertEqual(len(summary),6)
+        self.assertEqual(summary.query("region == -1 and cell_type == 'Exocrine'").n_alleles.iloc[0],0)
 
 
 if __name__ == "__main__":

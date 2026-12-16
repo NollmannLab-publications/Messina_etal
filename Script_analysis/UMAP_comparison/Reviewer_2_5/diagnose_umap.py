@@ -11,7 +11,7 @@ from matplotlib.colors import LogNorm, Normalize
 import numpy as np
 import pandas as pd
 
-from reviewer_2_5_umap import CELL_TYPES, POPULATIONS, file_hash, scan_contacts
+from reviewer_2_5_umap import CELL_TYPES, POPULATIONS, file_hash, scan_contacts, validate_saved_rows
 
 
 def collect_quality(input_dir, run_dir):
@@ -41,13 +41,10 @@ def collect_quality(input_dir, run_dir):
         info, vectors, kept, qc = scan_contacts(path, materialize=True, return_quality=True, **options)
         subset = assignments[assignments.cell_type == cell_type].copy()
         rows = subset.contact_row.to_numpy()
-        if not np.issubdtype(rows.dtype, np.integer) or not np.array_equal(np.sort(rows), kept):
-            raise ValueError(f"{pop}: saved row assignments differ from the reconstructed input selection")
-        if len(rows) != item["n_traces"]:
-            raise ValueError(f"{pop}: saved trace count disagrees with metadata")
+        positions = validate_saved_rows(rows, kept, item)
         for key, values in qc.items():
             subset[key] = values[rows]
-        matrices.append(vectors[np.searchsorted(kept, rows)])
+        matrices.append(vectors[positions])
         frames.append(subset)
         provenance.append({"population": pop, "input": expected, "conversion": options,
                            "n_original": info["n_input_traces"], "n_embedded": len(rows)})

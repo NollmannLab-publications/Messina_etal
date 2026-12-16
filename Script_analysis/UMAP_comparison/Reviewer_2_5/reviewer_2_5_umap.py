@@ -263,9 +263,12 @@ def read_trace_ids(path, size):
     return ids
 
 
-def load_contacts(directory, population, **conversion):
+def load_contacts(directory, population, quality_out=None, **conversion):
     path = directory / f"contact_{population}_50p.npy"
-    summary, contacts, contact_rows = scan_contacts(path, materialize=True, **conversion)
+    scanned = scan_contacts(path, materialize=True, return_quality=quality_out is not None, **conversion)
+    summary, contacts, contact_rows = scanned[:3]
+    if quality_out is not None:
+        quality_out.update({k: v[contact_rows] for k, v in scanned[3].items()})
     id_path = directory / f"contact_{population}_trace_ids.npy"
     ids = read_trace_ids(id_path, summary["n_input_traces"]) if id_path.exists() else None
     trace_ids = ids[contact_rows].to_numpy() if ids is not None else contact_rows.astype(str)
@@ -290,6 +293,59 @@ def load_contacts(directory, population, **conversion):
         print(f"{population}: encoded {summary['nan_values']:,} missing pairs as zero "
               "(matches original Hi-M contact preprocessing)", flush=True)
     return contacts, trace_ids, contact_rows, metadata, ids
+
+
+def row_digest(rows):
+    return hashlib.sha256(np.asarray(np.sort(rows), dtype="<i8").tobytes()).hexdigest()
+
+
+def validate_saved_rows(rows, kept, item):
+    """Check exact saved selection, including optional stratified subsample."""
+    rows = np.asarray(rows)
+    if not np.issubdtype(rows.dtype, np.integer) or len(np.unique(rows)) != len(rows):
+        raise ValueError("Invalid or duplicate original row indices")
+    if len(rows) != item["n_traces"] or not np.isin(rows, kept).all():
+        raise ValueError("Saved row indices do not match the available input rows")
+    matching = item.get("coverage_matching")
+    if matching:
+        if row_digest(rows) != matching["selected_row_sha256"]:
+            raise ValueError("Saved rows differ from the recorded coverage-matched selection")
+    elif not np.array_equal(np.sort(rows), kept):
+        raise ValueError("Saved rows differ from the reconstructed quality-filtered input")
+    return np.searchsorted(kept, rows)
+
+
+def match_coverage(raw_data, quality, seed):
+    """Balance populations exactly by detected-barcode and observed-pair counts."""
+    strata = [np.column_stack([q["n_detected_barcodes"], q["n_observed_pairs"]])
+              for q in quality]
+    all_strata = np.unique(np.concatenate(strata), axis=0)
+    rng = np.random.default_rng(seed)
+    selected, records = [[], []], []
+    for n_barcodes, n_pairs in all_strata:
+        eligible = [np.flatnonzero((s[:,0] == n_barcodes) & (s[:,1] == n_pairs))
+                    for s in strata]
+        take = min(map(len, eligible))
+        records.append(dict(n_detected_barcodes=int(n_barcodes), n_observed_pairs=int(n_pairs),
+                            exocrine_available=len(eligible[0]), beta_available=len(eligible[1]),
+                            retained_per_population=take))
+        if take:
+            for k, rows in enumerate(eligible):
+                selected[k].extend(rng.choice(rows, take, replace=False).tolist())
+    matched = []
+    for data, indices in zip(raw_data, selected):
+        indices = np.asarray(sorted(indices), dtype=int)
+        contacts, ids, rows, metadata, full_ids = data
+        original_n = len(rows)
+        rows = rows[indices]
+        if len(rows) < 4:
+            raise ValueError("Fewer than four coverage-matched traces per population")
+        meta = dict(metadata, n_traces=len(rows), coverage_matching=dict(
+            seed=seed, strata=["n_detected_barcodes", "n_observed_pairs"],
+            n_before=original_n, n_after=len(rows), selected_row_sha256=row_digest(rows)))
+        matched.append((contacts[indices], ids[indices], rows, meta, full_ids))
+        print(f"{meta['population']}: coverage matched {len(rows):,}/{original_n:,}", flush=True)
+    return matched, pd.DataFrame(records)
 
 
 def load_population(directory, population, assume_order, raw=None, **conversion):
@@ -566,6 +622,10 @@ def main():
                         help="Raw contacts only (default), or paired raw and 3DTopic analysis")
     parser.add_argument("--assume-matched-order", action="store_true",
                         help="Matched mode only: declare common original trace order")
+    parser.add_argument("--match-coverage", action="store_true",
+                        help="Equalize populations by exact detected-barcode/observed-pair count strata")
+    parser.add_argument("--coverage-seed", type=int, default=25,
+                        help="Seed for coverage-matched selection (default 25)")
     parser.add_argument("--half-samples", type=int, help="Override the configured resampling count")
     parser.add_argument("--symmetric-filter", action="store_true",
                         help="Apply the shifted-grid cutoff to absolute log-ratios")
@@ -578,7 +638,15 @@ def main():
         config["half_samples"] = args.half_samples
     if config["half_samples"] < 2:
         parser.error("--half-samples must be at least 2")
-    raw_data = [load_contacts(args.input_dir, population, **conversion) for population in POPULATIONS]
+    if args.match_coverage and args.input_kind != "distances":
+        parser.error("--match-coverage requires distance maps to infer detection")
+    quality = [{}, {}] if args.match_coverage else [None, None]
+    raw_data = [load_contacts(args.input_dir, population, quality_out=q, **conversion)
+                for population, q in zip(POPULATIONS, quality)]
+    match_table = None
+    if args.match_coverage:
+        raw_data, match_table = match_coverage(raw_data, quality, args.coverage_seed)
+    del quality
     if raw_data[0][0].shape[1] != raw_data[1][0].shape[1]:
         raise ValueError("The two populations must have identical barcode-pair counts")
     sizes = [len(data[0]) for data in raw_data]
@@ -611,6 +679,10 @@ def main():
                                        min_ratio=config["min_ratio"]))
     args.output_dir.mkdir(parents=True, exist_ok=True)
     save_comparison(results, contacts, frame, args.output_dir)
+    from region_maps import save_region_atlas
+    save_region_atlas(contacts, frame, args.output_dir, config["grid_size"])
+    if match_table is not None:
+        match_table.to_csv(args.output_dir / "coverage_matching.csv", index=False)
     metadata = dict(mode=args.mode, config=config, symmetric_filter=args.symmetric_filter,
                     populations=input_metadata,
                     versions={p: version(p) for p in ("umap-learn", "numpy", "scipy", "pandas",

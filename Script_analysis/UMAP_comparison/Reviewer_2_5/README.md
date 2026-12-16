@@ -231,3 +231,62 @@ directory for each sensitivity analysis. Thresholds, retained row indices and
 sequential exclusion counts are recorded; each distinct selection gets a
 different embedding cache key. The 50% cutoff is computed from the distance
 pairs and may not exactly reproduce original per-barcode efficiency files.
+
+## Differential-region contact-map atlas
+
+The existing signed differential occupancy grid is segmented into
+4-connected regions of occupied pixels with the same sign (excluding isolated
+pixels). Positive region IDs indicate exocrine-favored differential grid
+signals; negative IDs indicate beta-favored signals. These are not HDBSCAN
+clusters. Check the actual population occupancy fractions as well as the
+grid sign, since interpolated/resampled signals do not guarantee that the
+overall occupancy difference in every small region has that sign.
+
+Each run now produces a multipage `region_atlas_Raw_contacts.pdf` (and, in
+paired mode, `region_atlas_3DTopic_weights.pdf`). The first page shows the
+labeled connected grid regions and assigned allele points. For **every** region,
+the remaining pages show the exocrine, beta, pooled, and exocrine-minus-beta
+mean contact maps, with allele counts and population fractions. All mean maps
+use the same 0–1 scale; difference maps use a symmetric -1–1 scale. A map
+without any alleles for a condition is undefined, not zero. Missing pairs
+retain the original zero encoding, so these means are over all selected
+alleles, not just observed pairs.
+
+To generate these outputs from an existing run without fitting UMAP again:
+
+```bash
+uv run --locked region_maps.py --input-dir "$DATA" \
+    --run-dir "$DATA/results/raw_100nm_qc_min5" \
+    --output-dir "$DATA/results/raw_100nm_qc_min5_regions"
+```
+
+The standalone script validates hashes and reconstructed row selection against
+the original run. In addition to PDF, PNG and SVG overview plots, it writes
+`region_contact_maps_by_condition.csv` (allele counts, occupancy, average contact
+count, exocrine/beta map correlation, and mean pairwise cosine similarity
+among distinct alleles) and `region_contact_maps_by_condition.npz` (the actual
+symmetric matrices). The mean pairwise cosine is a descriptive structural
+coherence metric, not a direct estimate of the number of underlying CFMs.
+Compare patterns and within-region coherence on matched allele selections.
+
+## Coverage-matched control
+
+To control for differing amounts of missing pairwise information, use
+`--match-coverage` on distance maps, after quality filtering. The script
+selects equal numbers of exocrine and beta alleles within each exact joint
+stratum of detected-barcode count and observed-pair count, without replacement.
+It refits UMAP on these balanced populations; the seed and row selection
+hashes are recorded, and `coverage_matching.csv` reports retention per stratum.
+This balances total coverage, not the identity of missing barcode pairs or
+biological replicates.
+
+```bash
+uv run --locked reviewer_2_5_umap.py --input-dir "$DATA" \
+    --input-kind distances --distance-unit um --contact-threshold-nm 100 \
+    --min-barcode-efficiency 0.5 --max-contact-fraction 0.4 \
+    --min-contacts 5 --match-coverage --coverage-seed 25 \
+    --output-dir "$DATA/results/raw_100nm_qc_min5_coverage_matched"
+```
+
+Use a separate output directory for each matching seed. The diagnostic and
+standalone atlas scripts support these matched selections as well.
