@@ -1,4 +1,4 @@
-# Match the settings of UMAP comparison/parameters.yml.
+# Match the settings of UMAP_comparison/parameters.yml.
 # Input arrays are the already-filtered 100 nm contact maps (>50% detection).
 umap:
   metric: cosine
