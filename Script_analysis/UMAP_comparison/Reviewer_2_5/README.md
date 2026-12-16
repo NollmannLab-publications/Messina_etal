@@ -187,3 +187,47 @@ Input-format regression tests can be run with:
 ```bash
 uv run --locked python -m unittest test_input_formats
 ```
+
+## Diagnose the existing UMAP (no refit)
+
+After a raw run, use the saved trace coordinates and original distance input
+files. The diagnostic verifies the original input SHA-256 hashes and row
+selection before joining quality metrics to the saved embedding.
+
+```bash
+uv run --locked diagnose_umap.py --input-dir "$DATA" \
+    --run-dir "$DATA/results/raw_100nm" \
+    --output-dir "$DATA/results/raw_100nm_qc"
+```
+
+This produces four UMAP overlays (contact count, detected barcode count,
+pooled exact binary-pattern multiplicity, and contact frequency among observed
+pairs), in PDF, PNG and SVG; per-allele quality data; region/population
+summaries; and a filter-retention table for thresholds of 1, 3, 5 and 10
+contacts. The barcode count is inferred from barcodes having at least one
+finite off-diagonal distance, a lower-bound proxy if measured barcodes have
+missing pair distances. It is not inferred from binary-only arrays.
+The diagnostic counts repetitions among the embedded alleles, not all original
+maps. No new UMAP is fitted and the previous outputs are left unchanged.
+
+## Quality-filtered sensitivity runs
+
+The default preprocessing still keeps all nonempty binary contact vectors.
+To reproduce the documented comparison filters on distance data, use a
+strict minimum inferred barcode efficiency of 50% and a strict maximum contact
+fraction (among all possible pairs) of 40%. Additional minimum contact
+counts are sensitivity tests, not the original criterion.
+
+```bash
+uv run --locked reviewer_2_5_umap.py --input-dir "$DATA" \
+    --input-kind distances --distance-unit um --contact-threshold-nm 100 \
+    --min-barcode-efficiency 0.5 --max-contact-fraction 0.4 \
+    --min-contacts 1 --output-dir "$DATA/results/raw_100nm_qc_min1"
+```
+
+Use the same options with `inspect_arrays.py` to check exclusion counts before
+a full run. Change `--min-contacts` to 3, 5 or 10 and use a separate output
+directory for each sensitivity analysis. Thresholds, retained row indices and
+sequential exclusion counts are recorded; each distinct selection gets a
+different embedding cache key. The 50% cutoff is computed from the distance
+pairs and may not exactly reproduce original per-barcode efficiency files.

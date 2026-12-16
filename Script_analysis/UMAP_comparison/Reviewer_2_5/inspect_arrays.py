@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from reviewer_2_5_umap import (POPULATIONS, add_input_options, input_options,
+                               add_filter_options, filter_options,
                                load_population, scan_contacts)
 
 
@@ -43,8 +44,9 @@ def main():
     parser.add_argument("--mode", choices=("raw", "matched"), default="raw")
     parser.add_argument("--assume-matched-order", action="store_true")
     add_input_options(parser)
+    add_filter_options(parser)
     args = parser.parse_args()
-    conversion = input_options(parser, args)
+    conversion = {**input_options(parser, args), **filter_options(parser, args)}
     report = {}
     kinds = ("contact", "decomposition") if args.mode == "matched" else ("contact",)
     for population in POPULATIONS:

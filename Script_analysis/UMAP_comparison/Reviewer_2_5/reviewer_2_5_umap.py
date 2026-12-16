@@ -50,6 +50,28 @@ def add_input_options(parser):
                         help="Distance-to-contact threshold in nanometers (default: 100)")
 
 
+def add_filter_options(parser):
+    parser.add_argument("--min-contacts", type=int, default=1,
+                        help="Minimum number of contacts per trace (inclusive; default 1)")
+    parser.add_argument("--min-barcode-efficiency", type=float, default=None,
+                        help="Strict minimum fraction of detected barcodes, inferred from finite distance pairs")
+    parser.add_argument("--max-contact-fraction", type=float, default=None,
+                        help="Strict maximum fraction of all possible pairs in contact (e.g. 0.4)")
+
+
+def filter_options(parser, args):
+    if args.min_contacts < 1:
+        parser.error("--min-contacts must be at least one")
+    for flag, value in (("--min-barcode-efficiency", args.min_barcode_efficiency),
+                        ("--max-contact-fraction", args.max_contact_fraction)):
+        if value is not None and (not np.isfinite(value) or not 0 < value <= 1):
+            parser.error(f"{flag} must be in (0, 1]")
+    if args.min_barcode_efficiency is not None and args.input_kind != "distances":
+        parser.error("Barcode efficiency cannot be inferred safely from binary contact vectors")
+    return dict(min_contacts=args.min_contacts, min_barcode_efficiency=args.min_barcode_efficiency,
+                max_contact_fraction=args.max_contact_fraction)
+
+
 def input_options(parser, args):
     if args.input_kind == "distances" and args.distance_unit is None:
         parser.error("--distance-unit um or nm is required for distance inputs")
@@ -62,7 +84,8 @@ def input_options(parser, args):
 
 
 def scan_contacts(path, materialize=False, input_kind="contacts", distance_unit=None,
-                  contact_threshold_nm=100.0):
+                  contact_threshold_nm=100.0, min_contacts=1, min_barcode_efficiency=None,
+                  max_contact_fraction=None, return_quality=False):
     """Inspect or prepare contact vectors from binary or explicit-unit distance maps.
 
     Follow the source preprocessing: positive distances at or below threshold
@@ -71,6 +94,13 @@ def scan_contacts(path, materialize=False, input_kind="contacts", distance_unit=
     if input_kind not in ("contacts", "distances"):
         raise ValueError(f"Unknown input kind: {input_kind}")
     distances = input_kind == "distances"
+    if min_contacts < 1:
+        raise ValueError("min_contacts must be at least one")
+    for value in (min_barcode_efficiency, max_contact_fraction):
+        if value is not None and (not np.isfinite(value) or not 0 < value <= 1):
+            raise ValueError("Quality fractions must be in (0, 1]")
+    if min_barcode_efficiency is not None and not distances:
+        raise ValueError("Barcode efficiency cannot be inferred from binary contacts")
     if distances:
         if distance_unit not in ("um", "nm"):
             raise ValueError("Specify distance_unit='um' or 'nm' for distance arrays")
@@ -106,6 +136,11 @@ def scan_contacts(path, materialize=False, input_kind="contacts", distance_unit=
         raise ValueError(f"{path.name}: expected (alleles, barcodes, barcodes) or (alleles, pairs)")
     vectors = np.empty((len(data), pairs), dtype=np.uint8) if materialize else None
     counts = np.zeros(len(data), dtype=np.int32)
+    detected_pairs = np.zeros(len(data), dtype=np.int32) if distances else None
+    detected_barcodes = np.zeros(len(data), dtype=np.int32) if distances else None
+    if distances:
+        pair_i, pair_j = np.triu_indices(barcodes, k=1)
+        incident = [(pair_i == i) | (pair_j == i) for i in range(barcodes)]
     nan_values = inf_values = nonbinary = asymmetric = negative = 0
     contact_disagreement_rows = contact_disagreement_pairs = 0
     missing_asymmetric_rows = zero_values = 0
@@ -132,6 +167,10 @@ def scan_contacts(path, materialize=False, input_kind="contacts", distance_unit=
             contact_disagreement_rows += int(np.any(disagreement, axis=1).sum())
             contact_disagreement_pairs += int(disagreement.sum())
         finite = np.isfinite(block)
+        if distances:
+            detected_pairs[start:end] = finite.sum(axis=1)
+            detected_barcodes[start:end] = sum(
+                finite[:, mask].any(axis=1).astype(np.int32) for mask in incident)
         nan_values += int(np.isnan(block).sum())
         inf_values += int(np.isinf(block).sum())
         negative += int((finite & (block < 0)).sum())
@@ -145,7 +184,18 @@ def scan_contacts(path, materialize=False, input_kind="contacts", distance_unit=
         if materialize:
             vectors[start:end] = is_contact
     fractions = counts / pairs
-    kept = np.flatnonzero(counts > 0)
+    keep = counts >= min_contacts
+    excluded_below_minimum = int((~keep).sum())
+    excluded_high = excluded_efficiency = 0
+    if max_contact_fraction is not None:
+        high = fractions >= max_contact_fraction
+        excluded_high = int((keep & high).sum())
+        keep &= ~high
+    if min_barcode_efficiency is not None:
+        low = detected_barcodes / barcodes <= min_barcode_efficiency
+        excluded_efficiency = int((keep & low).sum())
+        keep &= ~low
+    kept = np.flatnonzero(keep)
     problems = []
     if nonbinary and not distances:
         problems.append("finite off-diagonal values other than 0/1; if these are distances, use --input-kind distances and specify --distance-unit")
@@ -156,7 +206,7 @@ def scan_contacts(path, materialize=False, input_kind="contacts", distance_unit=
     if asymmetric and not distances:
         problems.append("asymmetric contact maps after missing pairs are encoded as zero")
     if len(kept) < 4:
-        problems.append("fewer than four nonempty traces")
+        problems.append("fewer than four traces pass the selected quality filters")
     warnings = []
     if distances and asymmetric:
         warnings.append("Distance asymmetry detected; using strict upper triangle, as in original preprocessing. Inspect contact_disagreement_rows and contact_disagreement_pairs.")
@@ -165,6 +215,13 @@ def scan_contacts(path, materialize=False, input_kind="contacts", distance_unit=
                 contact_threshold_nm=contact_threshold_nm if distances else None,
                 contact_threshold_input_units=threshold,
                 n_input_traces=len(data), n_retained_traces=len(kept),
+                quality_filters=dict(min_contacts=min_contacts,
+                                     min_barcode_efficiency=min_barcode_efficiency,
+                                     max_contact_fraction=max_contact_fraction),
+                exclusion_counts=dict(below_min_contacts=excluded_below_minimum,
+                                      high_contact_fraction=excluded_high,
+                                      low_barcode_efficiency=excluded_efficiency),
+                barcode_efficiency_method="barcodes with at least one finite upper-triangle distance (proxy)" if distances else None,
                 nan_values=nan_values, inf_values=inf_values,
                 nonbinary_values=nonbinary, asymmetric_rows=asymmetric,
                 negative_values=negative, zero_values=zero_values,
@@ -184,6 +241,15 @@ def scan_contacts(path, materialize=False, input_kind="contacts", distance_unit=
             raise ValueError(f"{path.name}: " + "; ".join(problems) +
                              ". Run inspect_arrays.py for details.")
         vectors = vectors[kept] if len(kept) != len(data) else vectors
+    if return_quality:
+        qc = dict(n_contacts=counts, contact_fraction_all_pairs=fractions)
+        if distances:
+            qc.update(n_observed_pairs=detected_pairs,
+                      n_detected_barcodes=detected_barcodes,
+                      barcode_efficiency=detected_barcodes / barcodes,
+                      contact_fraction_observed=np.divide(counts, detected_pairs,
+                          out=np.full(len(data), np.nan), where=detected_pairs > 0))
+        return info, vectors, kept, qc
     return info, vectors, kept
 
 
@@ -215,9 +281,11 @@ def load_contacts(directory, population, **conversion):
         for warning in summary["warnings"]:
             print(f"{population}: {warning} "
                   f"({summary['contact_disagreement_rows']} discordant contact rows)", flush=True)
-    if summary["zero_contact_rows"]:
-        print(f"{population}: excluded {summary['zero_contact_rows']:,} zero-contact traces "
-              f"(cosine distance; original row indices retained)", flush=True)
+    exclusions = summary["exclusion_counts"]
+    print(f"{population}: retained {len(contacts):,}/{summary['n_input_traces']:,}; "
+          f"excluded below minimum contacts={exclusions['below_min_contacts']:,}, "
+          f"high contact fraction={exclusions['high_contact_fraction']:,}, "
+          f"low barcode efficiency={exclusions['low_barcode_efficiency']:,}", flush=True)
     if summary["nan_values"]:
         print(f"{population}: encoded {summary['nan_values']:,} missing pairs as zero "
               "(matches original Hi-M contact preprocessing)", flush=True)
@@ -502,8 +570,9 @@ def main():
     parser.add_argument("--symmetric-filter", action="store_true",
                         help="Apply the shifted-grid cutoff to absolute log-ratios")
     add_input_options(parser)
+    add_filter_options(parser)
     args = parser.parse_args()
-    conversion = input_options(parser, args)
+    conversion = {**input_options(parser, args), **filter_options(parser, args)}
     config = load_config(args.config)
     if args.half_samples is not None:
         config["half_samples"] = args.half_samples

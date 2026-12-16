@@ -1,11 +1,14 @@
 """Input regression tests (uv run --locked python -m unittest test_input_formats)."""
 import tempfile
+import json
 import unittest
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
-from reviewer_2_5_umap import POPULATIONS, load_contacts, load_population, scan_contacts
+from reviewer_2_5_umap import CELL_TYPES, POPULATIONS, file_hash, load_contacts, load_population, scan_contacts
+from diagnose_umap import collect_quality
 
 
 class InputFormatsTest(unittest.TestCase):
@@ -80,6 +83,28 @@ class InputFormatsTest(unittest.TestCase):
             scan_contacts(self.path, materialize=True, input_kind="distances",
                           distance_unit="um")
 
+    def test_quality_filters_and_detection_proxy(self):
+        maps = np.full((8, 25, 25), np.nan)
+        for k, (barcode_count, n_contacts) in enumerate([(12,5),(13,1),(13,3),
+                                                         (13,4),(25,120),(25,5),(25,6),(25,7)]):
+            i, j = np.triu_indices(barcode_count, 1)
+            maps[k, i, j] = maps[k, j, i] = .5
+            maps[k, i[:n_contacts], j[:n_contacts]] = .05
+            maps[k, j[:n_contacts], i[:n_contacts]] = .05
+        np.save(self.path, maps)
+        stats, matrix, kept, qc = scan_contacts(
+            self.path, materialize=True, input_kind="distances", distance_unit="um",
+            min_contacts=3, min_barcode_efficiency=.5, max_contact_fraction=.4,
+            return_quality=True)
+        np.testing.assert_array_equal(kept, [2,3,5,6,7])
+        np.testing.assert_array_equal(qc["n_detected_barcodes"], [12,13,13,13,25,25,25,25])
+        np.testing.assert_array_equal(qc["n_contacts"], [5,1,3,4,120,5,6,7])
+        self.assertEqual(stats["exclusion_counts"],
+                         dict(below_min_contacts=1, high_contact_fraction=1, low_barcode_efficiency=1))
+        self.assertEqual(qc["n_observed_pairs"][0], 66)
+        self.assertAlmostEqual(qc["contact_fraction_observed"][0], 5/66)
+        np.testing.assert_array_equal(matrix.sum(axis=1), qc["n_contacts"][kept])
+
     def test_raw_without_decomposition_and_optional_id_alignment(self):
         np.save(self.path, self.maps)
         raw = load_contacts(self.directory, self.population)
@@ -94,6 +119,35 @@ class InputFormatsTest(unittest.TestCase):
         np.testing.assert_array_equal(ids[order][weight_rows], ids[1:])
         np.testing.assert_array_equal(aligned, weights[weight_rows])
         self.assertEqual(metadata["alignment"], "Verified by trace ID")
+
+    def test_quality_join_old_run_and_hash_check(self):
+        run = self.directory / "run"
+        run.mkdir()
+        frames, metadata = [], []
+        for pop, cell_type in zip(POPULATIONS, CELL_TYPES):
+            path = self.directory / f"contact_{pop}_50p.npy"
+            distances = np.where(self.maps == 1, .05, .5)
+            distances[np.isnan(self.maps)] = np.nan
+            np.save(path, distances)
+            rows = np.arange(1, 6)[::-1]
+            frames.append(pd.DataFrame(dict(cell_type=cell_type, contact_row=rows,
+                              Raw_contacts_umap1=rows, Raw_contacts_umap2=-rows,
+                              Raw_contacts_region=0)))
+            metadata.append(dict(population=pop, n_traces=5,
+                                 inputs={"contact": {"name": path.name, "sha256": file_hash(path)}},
+                                 contact_preprocessing=dict(input_kind="distances",
+                                     distance_unit="um", contact_threshold_nm=100)))
+        pd.concat(frames).to_csv(run / "trace_assignments.csv", index=False)
+        (run / "run_metadata.json").write_text(json.dumps({"populations": metadata}))
+        frame, retention, _ = collect_quality(self.directory, run)
+        self.assertEqual(len(frame), 10)
+        self.assertTrue((frame.identical_pattern_count == 10).all())
+        self.assertTrue((frame.n_contacts == 1).all())
+        self.assertTrue((frame.Raw_contacts_umap1 == frame.contact_row).all())
+        self.assertEqual(retention.query("min_contacts == 3").n_retained.sum(), 0)
+        np.save(path, distances + 1)
+        with self.assertRaisesRegex(ValueError, "input hash"):
+            collect_quality(self.directory, run)
 
 
 if __name__ == "__main__":
