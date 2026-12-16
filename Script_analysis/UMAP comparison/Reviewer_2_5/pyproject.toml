@@ -1,0 +1,17 @@
+[project]
+name = "messina-reviewer-2-5"
+version = "0.1.0"
+description = "Matched UMAP of raw contacts and 3DTopic weights"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "numpy>=1.26,<3",
+  "scipy>=1.12,<2",
+  "pandas>=2.2,<4",
+  "matplotlib>=3.8,<4",
+  "scikit-learn>=1.6,<2",
+  "umap-learn>=0.5.7,<0.6",
+  "pyyaml>=6,<7",
+]
+
+[tool.uv]
+package = false
