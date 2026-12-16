@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Compare raw contacts and 3DTopic weights for the same Pdx1 allele traces.
+"""Analyze raw Pdx1 contact maps; optionally compare with matched 3DTopic weights.
 
 Requires numpy, scipy, matplotlib, pandas, and umap-learn. Example:
     python reviewer_2_5_umap.py --input-dir /path/to/arrays --output-dir reviewer_2_5
 
-Inputs use the repository's contact_<population>_50p.npy and
-decomposition_<population>_50p.npy naming. Optionally add both
+Raw mode needs only contact_<population>_50p.npy (square matrices or condensed
+vectors). Use --mode matched to also load decomposition_<population>_50p.npy.
+For matched mode optionally add both
 contact_<population>_trace_ids.npy and decomposition_<population>_trace_ids.npy
 (1-D strings or integers) for each population. If row correspondence is
 documented by the common export, use --assume-matched-order.
@@ -38,51 +39,155 @@ SETTINGS = dict(metric="cosine", min_dist=0.3, n_neighbors=50,
                 n_components=2, random_state=25, n_jobs=1)
 
 
-def load_population(directory, population, assume_order):
-    paths = {kind: directory / f"{kind}_{population}_50p.npy"
-             for kind in ("contact", "decomposition")}
-    contacts, weights = (np.load(path, mmap_mode="r", allow_pickle=False) for path in paths.values())
-    if contacts.ndim != 2 or weights.ndim != 2 or len(contacts) != len(weights):
-        raise ValueError(f"{population}: expected paired 2D arrays with equal row counts")
-    pairs = contacts.shape[1]
-    barcodes = (1 + isqrt(1 + 8 * pairs)) // 2
-    if pairs == 0 or barcodes * (barcodes - 1) // 2 != pairs:
-        raise ValueError(f"{population}: contacts must use condensed barcode-pair order")
-    if len(contacts) < 4 or any(np.any((chunk != 0) & (chunk != 1))
-                               for chunk in np.array_split(contacts, max(1, (len(contacts) + 4095) // 4096))):
-        raise ValueError(f"{population}: expected binary contact vectors and at least four traces")
-    if np.any(~contacts.any(axis=1)):
-        raise ValueError(f"{population}: zero-contact traces found. Check the original Fig. 4 export.")
-    if weights.shape[1] < 2 or not np.isfinite(weights).all() or np.any(weights < 0):
+def scan_contacts(path, materialize=False):
+    """Inspect condensed vectors or trace-by-square contact matrices in chunks.
+
+    The repository's Hi-M preprocessing converts missing pairs to zero and
+    flattens the strict upper triangle. Nonbinary data are not thresholded here.
+    """
+    data = np.load(path, mmap_mode="r", allow_pickle=False)
+    info = dict(shape=list(data.shape), dtype=str(data.dtype),
+                size_bytes=path.stat().st_size)
+    if data.dtype.kind not in "biuf":
+        raise ValueError(f"{path.name}: expected real numeric or boolean maps")
+    if data.ndim == 3 and data.shape[1] == data.shape[2] and data.shape[1] >= 2:
+        barcodes = data.shape[1]
+        pairs = barcodes * (barcodes - 1) // 2
+        upper = np.triu_indices(barcodes, k=1)
+        layout = "square_matrices"
+    elif data.ndim == 2:
+        pairs = data.shape[1]
+        barcodes = (1 + isqrt(1 + 8 * pairs)) // 2
+        if pairs == 0 or barcodes * (barcodes - 1) // 2 != pairs:
+            raise ValueError(f"{path.name}: cannot infer barcode count from {pairs} features")
+        upper = None
+        layout = "condensed_upper_triangle"
+    else:
+        raise ValueError(f"{path.name}: expected (alleles, barcodes, barcodes) or (alleles, pairs)")
+    vectors = np.empty((len(data), pairs), dtype=np.uint8) if materialize else None
+    counts = np.zeros(len(data), dtype=np.int32)
+    nan_values = inf_values = nonbinary = asymmetric = 0
+    finite_min, finite_max = np.inf, -np.inf
+    for start in range(0, len(data), 4096):
+        end = min(start + 4096, len(data))
+        part = data[start:end]
+        if upper is None:
+            block = part
+        else:
+            block = part[:, upper[0], upper[1]]
+            lower = part[:, upper[1], upper[0]]
+            # NaN and zero both encode an absent contact in the source workflow.
+            asymmetric += int(np.any(
+                np.where(np.isnan(block), 0, block) != np.where(np.isnan(lower), 0, lower),
+                axis=1).sum())
+        finite = np.isfinite(block)
+        nan_values += int(np.isnan(block).sum())
+        inf_values += int(np.isinf(block).sum())
+        nonbinary += int((finite & (block != 0) & (block != 1)).sum())
+        if finite.any():
+            finite_min = min(finite_min, float(block[finite].min()))
+            finite_max = max(finite_max, float(block[finite].max()))
+        is_contact = block == 1
+        counts[start:end] = is_contact.sum(axis=1)
+        if materialize:
+            vectors[start:end] = is_contact
+    fractions = counts / pairs
+    kept = np.flatnonzero(counts > 0)
+    problems = []
+    if nonbinary:
+        problems.append("finite off-diagonal values other than 0/1; verify these are binary contacts, not distances")
+    if inf_values:
+        problems.append("infinite off-diagonal values")
+    if asymmetric:
+        problems.append("asymmetric contact maps after missing pairs are encoded as zero")
+    if len(kept) < 4:
+        problems.append("fewer than four nonempty traces")
+    info.update(layout=layout, n_barcodes=barcodes, n_pairs=pairs,
+                n_input_traces=len(data), n_retained_traces=len(kept),
+                nan_values=nan_values, inf_values=inf_values,
+                nonbinary_values=nonbinary, asymmetric_rows=asymmetric,
+                minimum=finite_min if np.isfinite(finite_min) else None,
+                maximum=finite_max if np.isfinite(finite_max) else None,
+                zero_contact_rows=int((counts == 0).sum()),
+                fraction_ge_0_4_rows=int((fractions >= .4).sum()),
+                contact_fraction_quantiles=np.quantile(fractions, [0,.25,.5,.75,1]).tolist()
+                if len(fractions) else None,
+                ready=not problems, problems=problems)
+    if materialize:
+        if problems:
+            raise ValueError(f"{path.name}: " + "; ".join(problems) +
+                             ". Run inspect_arrays.py for details.")
+        vectors = vectors[kept] if len(kept) != len(data) else vectors
+    return info, vectors, kept
+
+
+def read_trace_ids(path, size):
+    values = np.load(path, allow_pickle=False)
+    if values.shape != (size,) or values.dtype.kind not in "iUSu":
+        raise ValueError(f"{path.name}: invalid trace IDs")
+    ids = pd.Index(values.astype(str))
+    if ids.has_duplicates or "" in ids:
+        raise ValueError(f"{path.name}: repeated or empty trace IDs")
+    return ids
+
+
+def load_contacts(directory, population):
+    path = directory / f"contact_{population}_50p.npy"
+    summary, contacts, contact_rows = scan_contacts(path, materialize=True)
+    id_path = directory / f"contact_{population}_trace_ids.npy"
+    ids = read_trace_ids(id_path, summary["n_input_traces"]) if id_path.exists() else None
+    trace_ids = ids[contact_rows].to_numpy() if ids is not None else contact_rows.astype(str)
+    input_metadata = {"contact": {"name": path.name, "sha256": file_hash(path)}}
+    if ids is not None:
+        input_metadata["contact_ids"] = {"name": id_path.name, "sha256": file_hash(id_path)}
+    metadata = dict(population=population, alignment="Not required (raw contacts only)",
+                    n_traces=len(contacts), contact_preprocessing=summary,
+                    inputs=input_metadata)
+    if summary["zero_contact_rows"]:
+        print(f"{population}: excluded {summary['zero_contact_rows']:,} zero-contact traces "
+              f"(cosine distance; original row indices retained)", flush=True)
+    if summary["nan_values"]:
+        print(f"{population}: encoded {summary['nan_values']:,} missing pairs as zero "
+              "(matches original Hi-M contact preprocessing)", flush=True)
+    return contacts, trace_ids, contact_rows, metadata, ids
+
+
+def load_population(directory, population, assume_order, raw=None):
+    """Optional paired analysis using trace IDs or documented common export order."""
+    contacts, trace_ids, contact_rows, raw_meta, contact_ids = (
+        load_contacts(directory, population) if raw is None else raw)
+    path = directory / f"decomposition_{population}_50p.npy"
+    weights = np.load(path, mmap_mode="r", allow_pickle=False)
+    if weights.ndim != 2 or weights.shape[1] < 2 or not np.isfinite(weights).all() or np.any(weights < 0):
         raise ValueError(f"{population}: invalid CFM weights")
     if not np.allclose(weights.sum(axis=1), 1, atol=1e-5):
         raise ValueError(f"{population}: expected normalized CFM weights")
-    id_paths = {kind: directory / f"{kind}_{population}_trace_ids.npy" for kind in paths}
-    if any(path.exists() for path in id_paths.values()):
-        ids = {kind: np.load(path, allow_pickle=False) for kind, path in id_paths.items()}
-        for kind, values in ids.items():
-            if values.shape != (len(contacts),) or values.dtype.kind not in "iUSu":
-                raise ValueError(f"{population}: invalid {kind} trace IDs")
-            ids[kind] = pd.Index(values.astype(str))
-            if ids[kind].has_duplicates or "" in ids[kind]:
-                raise ValueError(f"{population}: repeated or empty {kind} trace IDs")
-        weight_rows = ids["decomposition"].get_indexer(ids["contact"])
+    id_path = directory / f"decomposition_{population}_trace_ids.npy"
+    if contact_ids is not None or id_path.exists():
+        if contact_ids is None or not id_path.exists():
+            raise ValueError(f"{population}: provide both contact and decomposition trace ID files")
+        weight_ids = read_trace_ids(id_path, len(weights))
+        weight_rows = weight_ids.get_indexer(contact_ids[contact_rows])
         if np.any(weight_rows < 0):
-            raise ValueError(f"{population}: contact and CFM trace IDs differ")
-        trace_ids = ids["contact"].to_numpy()
+            raise ValueError(f"{population}: some retained contacts have no matching CFM trace ID")
+        # Any additional weight IDs must correspond to known contact rows (e.g. excluded empty maps).
+        if np.any(contact_ids.get_indexer(weight_ids) < 0):
+            raise ValueError(f"{population}: decomposition contains unknown trace IDs")
         alignment = "Verified by trace ID"
-        paths.update({f"{kind}_ids": path for kind, path in id_paths.items()})
     elif assume_order:
-        weight_rows = np.arange(len(contacts))
-        trace_ids = weight_rows.astype(str)
+        if len(weights) != raw_meta["contact_preprocessing"]["n_input_traces"]:
+            raise ValueError(f"{population}: unequal original row counts; cannot assume common order")
+        weight_rows = contact_rows.copy()
         alignment = "Assumed common export order"
     else:
         raise ValueError(f"{population}: provide paired trace IDs or use --assume-matched-order "
                          "if the common export guarantees row order")
-    metadata = dict(population=population, alignment=alignment, n_traces=len(contacts),
-                    inputs={kind: {"name": path.name, "sha256": file_hash(path)}
-                            for kind, path in paths.items()})
-    return contacts.astype(np.uint8), weights[weight_rows], trace_ids, weight_rows, metadata
+    paths = dict(raw_meta["inputs"])
+    paths["decomposition"] = {"name": path.name, "sha256": file_hash(path)}
+    if id_path.exists():
+        paths["decomposition_ids"] = {"name": id_path.name, "sha256": file_hash(id_path)}
+    metadata = dict(raw_meta, alignment=alignment, inputs=paths)
+    return weights[weight_rows], weight_rows, metadata
 
 
 def file_hash(path):
@@ -179,7 +284,8 @@ def describe_regions(groups, contacts, cell_types, representation):
 def save_comparison(results, contacts, frame, output):
     rows, comparisons, map_outputs = [], [], {}
     maps_by_representation = {}
-    figure, axes = plt.subplots(2, 4, figsize=(12, 6), layout="constrained")
+    figure, axes = plt.subplots(len(results), 4, figsize=(12, 3.2 * len(results)),
+                               squeeze=False, layout="constrained")
     vmax = max(0.01, *(np.abs(result[2]).max() for result in results.values()))
     map_vmax = 0.01
     map_artists = []
@@ -227,38 +333,40 @@ def save_comparison(results, contacts, frame, output):
     if map_artists:
         figure.colorbar(map_artists[0], ax=axes[:, 2:], label="Mean binary contact", shrink=.65)
     for ext in ("pdf", "svg", "png"):
-        figure.savefig(output / f"reviewer_2_5_matched_umap.{ext}", dpi=240)
+        suffix = "matched" if len(results) == 2 else "raw"
+        figure.savefig(output / f"reviewer_2_5_{suffix}_umap.{ext}", dpi=240)
     plt.close(figure)
-    raw, cfm = (value[3] for value in results.values())
-    for cell_type in (*CELL_TYPES, "Pooled"):
-        in_type = np.ones(len(frame), dtype=bool) if cell_type == "Pooled" else frame.cell_type.eq(cell_type)
-        for name, sign in zip(CELL_TYPES, (1, -1)):
-            a, b = in_type & (raw * sign > 0), in_type & (cfm * sign > 0)
-            union = (a | b).sum()
-            comparisons.append(dict(cell_type=cell_type, enrichment=name, raw_n=a.sum(),
-                                    cfm_n=b.sum(), shared_n=(a & b).sum(), union_n=union,
-                                    jaccard=(a & b).sum() / union if union else np.nan))
     columns = ["representation", "region", "enrichment", "exocrine_n", "beta_n",
                "exocrine_fraction", "beta_fraction", "exocrine_minus_beta"]
     pd.DataFrame(rows, columns=columns).to_csv(output / "region_occupancy.csv", index=False)
-    pd.DataFrame(comparisons).to_csv(output / "matched_trace_overlap.csv", index=False)
-    baseline = contacts.mean(axis=0)
-    agreement = []
-    for (raw_id, raw_map), (cfm_id, cfm_map) in itertools.product(
-            maps_by_representation["Raw_contacts"].items(),
-            maps_by_representation["3DTopic_weights"].items()):
-        if raw_id * cfm_id < 0:
-            continue
-        a, b = raw_map - baseline, cfm_map - baseline
-        correlation = np.corrcoef(a, b)[0, 1] if a.std() > 0 and b.std() > 0 else np.nan
-        in_raw, in_cfm = raw == raw_id, cfm == cfm_id
-        agreement.append(dict(raw_region=raw_id, cfm_region=cfm_id,
-                              shared_n=(in_raw & in_cfm).sum(),
-                              jaccard=(in_raw & in_cfm).sum() / (in_raw | in_cfm).sum(),
-                              centered_map_pearson=correlation))
-    pd.DataFrame(agreement, columns=["raw_region", "cfm_region", "shared_n", "jaccard",
-                                     "centered_map_pearson"]).to_csv(
-                                         output / "matched_region_patterns.csv", index=False)
+    if len(results) == 2:
+        raw, cfm = (value[3] for value in results.values())
+        for cell_type in (*CELL_TYPES, "Pooled"):
+            in_type = np.ones(len(frame), dtype=bool) if cell_type == "Pooled" else frame.cell_type.eq(cell_type)
+            for name, sign in zip(CELL_TYPES, (1, -1)):
+                a, b = in_type & (raw * sign > 0), in_type & (cfm * sign > 0)
+                union = (a | b).sum()
+                comparisons.append(dict(cell_type=cell_type, enrichment=name, raw_n=a.sum(),
+                                        cfm_n=b.sum(), shared_n=(a & b).sum(), union_n=union,
+                                        jaccard=(a & b).sum() / union if union else np.nan))
+        pd.DataFrame(comparisons).to_csv(output / "matched_trace_overlap.csv", index=False)
+        baseline = contacts.mean(axis=0)
+        agreement = []
+        for (raw_id, raw_map), (cfm_id, cfm_map) in itertools.product(
+                maps_by_representation["Raw_contacts"].items(),
+                maps_by_representation["3DTopic_weights"].items()):
+            if raw_id * cfm_id < 0:
+                continue
+            a, b = raw_map - baseline, cfm_map - baseline
+            correlation = np.corrcoef(a, b)[0, 1] if a.std() > 0 and b.std() > 0 else np.nan
+            in_raw, in_cfm = raw == raw_id, cfm == cfm_id
+            agreement.append(dict(raw_region=raw_id, cfm_region=cfm_id,
+                                  shared_n=(in_raw & in_cfm).sum(),
+                                  jaccard=(in_raw & in_cfm).sum() / (in_raw | in_cfm).sum(),
+                                  centered_map_pearson=correlation))
+        pd.DataFrame(agreement, columns=["raw_region", "cfm_region", "shared_n", "jaccard",
+                                         "centered_map_pearson"]).to_csv(
+                                             output / "matched_region_patterns.csv", index=False)
     frame.to_csv(output / "trace_assignments.csv", index=False)
     np.savez_compressed(output / "region_contact_maps.npz", **map_outputs)
 
@@ -284,7 +392,7 @@ def embedding(matrix, sizes, settings, name, input_metadata, cache_dir):
         "umap-learn", "numpy", "scipy", "scikit-learn", "numba", "pynndescent")}
     cache_spec = dict(representation=name, settings=settings, sizes=sizes,
                       inputs=input_metadata, versions=transform_versions,
-                      method="fit_pooled_transform_each_v1")
+                      method="fit_pooled_transform_each_v2")
     key = hashlib.sha256(json.dumps(cache_spec, sort_keys=True).encode()).hexdigest()
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_dir / f"{name}_{key}.npy"
@@ -314,7 +422,10 @@ def main():
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("parameters.yml"))
     parser.add_argument("--cache-dir", type=Path, default=Path(__file__).with_name(".cache"))
-    parser.add_argument("--assume-matched-order", action="store_true")
+    parser.add_argument("--mode", choices=("raw", "matched"), default="raw",
+                        help="Raw contacts only (default), or paired raw and 3DTopic analysis")
+    parser.add_argument("--assume-matched-order", action="store_true",
+                        help="Matched mode only: declare common original trace order")
     parser.add_argument("--half-samples", type=int, help="Override the configured resampling count")
     parser.add_argument("--symmetric-filter", action="store_true",
                         help="Apply the shifted-grid cutoff to absolute log-ratios")
@@ -324,33 +435,40 @@ def main():
         config["half_samples"] = args.half_samples
     if config["half_samples"] < 2:
         parser.error("--half-samples must be at least 2")
-    datasets = [load_population(args.input_dir, population, args.assume_matched_order)
-                for population in POPULATIONS]
-    if datasets[0][0].shape[1] != datasets[1][0].shape[1]:
+    raw_data = [load_contacts(args.input_dir, population) for population in POPULATIONS]
+    if raw_data[0][0].shape[1] != raw_data[1][0].shape[1]:
         raise ValueError("The two populations must have identical barcode-pair counts")
-    if datasets[0][1].shape[1] != datasets[1][1].shape[1]:
-        raise ValueError("The two populations must have the same number of reference CFMs")
-    contacts, weights = (np.concatenate([dataset[index] for dataset in datasets])
-                         for index in (0, 1))
-    sizes = [len(dataset[0]) for dataset in datasets]
+    sizes = [len(data[0]) for data in raw_data]
     if sum(sizes) <= config["umap"]["n_neighbors"]:
         raise ValueError("The pooled dataset must contain more traces than n_neighbors")
+    contacts = np.concatenate([data[0] for data in raw_data])
     frame = pd.DataFrame(dict(cell_type=np.repeat(CELL_TYPES, sizes),
-                              trace_id=np.concatenate([data[2] for data in datasets]),
-                              contact_row=np.concatenate([np.arange(size) for size in sizes]),
-                              cfm_row=np.concatenate([data[3] for data in datasets])))
-    input_metadata = [data[4] for data in datasets]
-    del datasets
+                              trace_id=np.concatenate([data[1] for data in raw_data]),
+                              contact_row=np.concatenate([data[2] for data in raw_data])))
+    raw_metadata = [data[3] for data in raw_data]
+    input_metadata = raw_metadata
+    representations = [("Raw_contacts", contacts, raw_metadata)]
+    if args.mode == "matched":
+        pairs = [load_population(args.input_dir, population, args.assume_matched_order, raw=data)
+                 for population, data in zip(POPULATIONS, raw_data)]
+        if pairs[0][0].shape[1] != pairs[1][0].shape[1]:
+            raise ValueError("The two populations must have the same number of reference CFMs")
+        weights = np.concatenate([pair[0] for pair in pairs])
+        frame["cfm_row"] = np.concatenate([pair[1] for pair in pairs])
+        input_metadata = [pair[2] for pair in pairs]
+        representations.append(("3DTopic_weights", weights, input_metadata))
+        del pairs
+    del raw_data
     results = {}
-    for name, matrix in (("Raw_contacts", contacts), ("3DTopic_weights", weights)):
-        xy = embedding(matrix, sizes, config["umap"], name, input_metadata, args.cache_dir)
+    for name, matrix, inputs in representations:
+        xy = embedding(matrix, sizes, config["umap"], name, inputs, args.cache_dir)
         print(f"Calculating differential occupancy for {name}", flush=True)
         results[name] = (xy, *occupancy(xy, sizes, config["grid_size"], config["half_samples"],
                                        symmetric_filter=args.symmetric_filter,
                                        min_ratio=config["min_ratio"]))
     args.output_dir.mkdir(parents=True, exist_ok=True)
     save_comparison(results, contacts, frame, args.output_dir)
-    metadata = dict(config=config, symmetric_filter=args.symmetric_filter,
+    metadata = dict(mode=args.mode, config=config, symmetric_filter=args.symmetric_filter,
                     populations=input_metadata,
                     versions={p: version(p) for p in ("umap-learn", "numpy", "scipy", "pandas",
                                                       "matplotlib", "scikit-learn", "numba", "pynndescent")})

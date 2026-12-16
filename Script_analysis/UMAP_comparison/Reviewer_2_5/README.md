@@ -1,6 +1,11 @@
-# Reviewer 2.5 — matched raw-contact and 3DTopic UMAP
+# Reviewer 2.5 — direct UMAP of raw contacts
 
-This analysis asks whether cell-type-associated differences in Pdx1 chromatin organization can be recovered directly from raw binary contact maps, without first learning chromatin folding motifs (CFMs). It compares raw contacts and 3DTopic weights for the same allele traces, using the pooled UMAP and differential-occupancy workflow in the revision scripts. The original scripts and input files are not changed.
+This analysis asks whether cell-type-associated differences in Pdx1 chromatin
+organization can be recovered directly from raw binary contact maps without
+learning chromatin folding motifs (CFMs). The default mode uses **only contact
+maps**. An optional matched mode compares raw-contact and 3DTopic-weight UMAPs
+for the same allele traces, including trace-level overlap and contact-pattern
+agreement. The original scripts and input files are not changed.
 
 ## Setup
 
@@ -11,9 +16,11 @@ uv python install 3.11
 uv sync --locked
 ```
 
-The local `.venv` is independent of the rest of the repository. `uv.lock` records the resolved dependencies. The analysis is CPU-based; no GPU or CUDA setup is required.
+The local `.venv` is independent of the rest of the repository. If a parent
+project environment is already activated, deactivate it before running uv.
+`uv.lock` records the resolved dependencies. The analysis is CPU-based.
 
-## Input data and alignment
+## Raw inputs
 
 Set the directory containing the existing Fig. 4 population exports:
 
@@ -22,52 +29,135 @@ DATA="$HOME/Documents/ChatGPT/mouseHiM_paper"
 uv run --locked inspect_arrays.py --input-dir "$DATA" --output results/input_diagnostics.json
 ```
 
-Expected files:
+Only these two files are required in the default mode:
 
-| Population | Raw contact vectors | 3DTopic weights |
-| --- | --- | --- |
-| Exocrine | `contact_Pancreas_ND_exocrine_50p.npy` | `decomposition_Pancreas_ND_exocrine_50p.npy` |
-| Beta (endocrine) | `contact_Pancreas_ND_endocrine_50p.npy` | `decomposition_Pancreas_ND_endocrine_50p.npy` |
+| Population | Raw contact maps |
+| --- | --- |
+| Exocrine | `contact_Pancreas_ND_exocrine_50p.npy` |
+| Beta (endocrine) | `contact_Pancreas_ND_endocrine_50p.npy` |
 
-Use the already-filtered binary contact arrays (100 nm threshold) and corresponding normalized weights in the common reference CFM basis. Contacts must be two-dimensional (traces × condensed upper-triangle barcode pairs, in the same order as SciPy `squareform`); weights must be traces × CFMs. The program checks binary values, nonzero contact rows, normalized weights, matching trace counts and matching feature counts. The diagnostic additionally reports nonfinite values, contact sparsity, and the number of highly contacted rows. Do not silently drop, impute or reorder input rows without documenting the change.
+Both square arrays (alleles × barcodes × barcodes, e.g. N × 25 × 25) and
+condensed arrays (alleles × barcode pairs) are supported. The program extracts
+the strict upper triangle of a square array (300 features for 25 barcodes),
+in the same order as the repository's `him_map_2d_to_1d` and SciPy
+`squareform`. The diagonal is omitted; symmetric maps are required.
+Finite off-diagonal entries must be binary (0/1) using the existing contact
+definition (100 nm in the revision settings); the script does not infer a
+distance threshold or binarize arbitrary distance values. Missing pairs
+(NaN) are encoded as zero, as in the repository's `pwd_to_contact`. Infinities
+and nonbinary values are rejected.
 
-For verifiable row matching, supply one-dimensional unique string or integer ID arrays named `contact_Pancreas_ND_exocrine_trace_ids.npy`, `decomposition_Pancreas_ND_exocrine_trace_ids.npy`, and correspondingly for `endocrine`. The program matches the weights to the contact IDs, checks both populations separately, and exports both original row indices. If trace IDs are unavailable, but the original common export demonstrably guarantees equal row order, add `--assume-matched-order`. Equal array lengths alone do **not** establish alignment. Without either trace IDs or a deliberate declaration, the analysis refuses to proceed. No source data are included in Git.
+Zero-contact traces are excluded and counted (as in the original LDA
+preprocessing; cosine distance is undefined for an empty vector).
+`trace_assignments.csv` retains original row indices even when rows are
+excluded. The diagnostic reports the full input shapes, off-diagonal value
+range, missing/nonbinary/asymmetric values, number of empty traces and
+contact-fraction quantiles. It also reports how many maps have at least 40%
+contacts, but does not silently apply an additional high-contact filter.
+Use the same already-filtered allele population as the published figure for
+a strict comparison and verify that the input counts agree with the original
+analysis. If zero encodes missing, mean contact maps are not corrected for
+missing-pair availability.
 
-## Run the primary comparison
+## Run the raw-only analysis
 
 ```bash
 uv run --locked reviewer_2_5_umap.py \
     --input-dir "$DATA" \
-    --output-dir results/primary
+    --output-dir results/raw
 ```
 
-If the original export guarantees matched order and the ID arrays are unavailable, append `--assume-matched-order` to that command. If the diagnostic reports invalid inputs, correct the input mapping or revisit the original export instead.
+No decomposition files or paired trace IDs are required. If a contact trace-ID
+array (see below) is supplied, the original trace IDs are exported; otherwise
+the original row indices are used.
 
-The settings in `parameters.yml` use cosine distance, 50 neighbors, minimum distance 0.3, two dimensions, random state 25, and one UMAP worker for reproducibility. Each representation is fitted jointly on both populations and each population is transformed separately, matching the existing embedding procedure. Differential occupancy uses a 15 × 15 bin grid, 25 grid shifts, 1,000 repeated random half-samples without replacement, separate within-population normalization, log10(exocrine/beta), and interpolation onto a 30 × 30 grid. Both representations use identical parameters and half-sample seeds. The primary analysis retains the original one-sided shifted-grid filtering rule. The connected occupied regions use four-neighbor connectivity; regions consisting of a single occupied grid pixel are excluded consistently in both representations. The UMAP coordinates are cached by file hashes, settings and relevant dependency versions, so subsequent occupancy checks do not need to recompute the UMAP.
+Both populations are fitted jointly and transformed separately, matching the
+existing embedding procedure. UMAP uses cosine distance, 50 neighbors,
+minimum distance 0.3, two dimensions, random state 25, and one worker for
+reproducibility. The initial computation on tens of thousands of traces can
+take substantial time. Differential occupancy uses a 15 × 15 bin grid,
+25 grid shifts, 1,000 repeated random half-samples without replacement,
+separate within-population normalization, log10(exocrine/beta), and
+interpolation onto a 30 × 30 grid. Both representations (if requested)
+use identical parameters and half-sample seeds.
 
-A quick smoke run with `--half-samples 10` verifies execution but should not be used for manuscript results. The full resampling and initial UMAP may take time depending on the dataset size.
+The primary analysis retains the original one-sided shifted-grid filtering
+rule. Connected occupied regions use four-neighbor connectivity; regions
+consisting of a single occupied grid pixel are excluded. The coordinates
+are cached by input hashes, settings and relevant dependency versions.
+Use `--half-samples 10` for a quick occupancy smoke run; the full resampling
+(default 1,000) is required for manuscript results.
+
+## Optional matched comparison with 3DTopic
+
+Use this only when the corresponding weights are available. Supply
+`decomposition_Pancreas_ND_exocrine_50p.npy` and
+`decomposition_Pancreas_ND_endocrine_50p.npy`: normalized allele × CFM
+weights in the common reference CFM basis.
+
+For verifiable row matching, supply one-dimensional unique string or integer
+ID arrays named `contact_Pancreas_ND_exocrine_trace_ids.npy`,
+`decomposition_Pancreas_ND_exocrine_trace_ids.npy`, and correspondingly for
+`endocrine`. The program matches the weights to the retained contact IDs
+and exports the original row indices. If trace IDs are unavailable but a
+common export demonstrably guarantees equal original row order, add
+`--assume-matched-order`. Equal array lengths alone do **not** establish
+alignment. Without a verified or declared pairing, only the raw analysis is
+appropriate.
+
+```bash
+uv run --locked inspect_arrays.py --mode matched --input-dir "$DATA"
+uv run --locked reviewer_2_5_umap.py --mode matched \
+    --input-dir "$DATA" --output-dir results/matched
+```
+
+Use the same raw inputs as the raw-only run to reuse its embedding cache.
+The matched run also checks normalized nonnegative finite weights and
+compatible CFM counts.
 
 ## Sensitivity check
 
-The original shifted-grid rule rejects bins with mean log-ratio > 1 or standard deviation > 1. This is not symmetric between populations. The following applies the same cutoff to absolute log-ratios in both representations, reusing cached UMAP embeddings:
+The original shifted-grid rule rejects bins with mean log-ratio > 1 or standard
+deviation > 1. This is not symmetric between populations. Apply the same
+cutoff to absolute log-ratios by using `--symmetric-filter`, e.g.:
 
 ```bash
 uv run --locked reviewer_2_5_umap.py \
-    --input-dir "$DATA" \
-    --output-dir results/symmetric \
-    --symmetric-filter
+    --input-dir "$DATA" --output-dir results/raw_symmetric --symmetric-filter
 ```
 
-Use the same ID/order option as for the primary comparison. A reproducibility check with another UMAP seed can be performed by copying `parameters.yml`, changing `random_state`, and passing `--config alternate.yml` with a different output directory.
+Use a separate output directory for each analysis. This reuses cached
+embeddings. To test another UMAP seed, copy `parameters.yml`, change
+`random_state`, and pass `--config alternate.yml`.
 
 ## Outputs
 
-- `reviewer_2_5_matched_umap.{pdf,svg,png}`: cell-type points, shared-scale differential occupancy and raw contact maps for the region with the largest signed difference in normalized cell-type occupancy in each representation and each direction. All raw maps use a shared scale. Raw maps describe mean binary contact frequency, not missing-pair-corrected probabilities if zeros also encode missing observations.
-- `region_occupancy.csv`: all retained regions, counts, within-cell-type fractions, and fraction differences.
-- `matched_trace_overlap.csv`: same-direction trace overlap and Jaccard index for raw and CFM-derived enriched regions, by population and pooled.
-- `matched_region_patterns.csv`: same-direction region-pair overlap, Jaccard and Pearson correlation of their contact patterns after subtracting the pooled mean contact map.
-- `trace_assignments.csv`: per-trace row indices, cell type, both UMAP embeddings and both region assignments.
-- `region_contact_maps.npz`: mean raw contact maps for all regions, including those not shown in the figure.
-- `run_metadata.json`: settings, dependency versions, input SHA-256 hashes and alignment status.
+- `reviewer_2_5_raw_umap.{pdf,svg,png}` (or `reviewer_2_5_matched_umap.*`):
+  cell-type points, differential occupancy and raw contact maps for the
+  selected enriched regions, using shared scales in matched mode.
+- `region_occupancy.csv`: retained regions, counts, within-cell-type fractions,
+  and fraction differences.
+- `trace_assignments.csv`: original row indices, cell types, embedding
+  coordinates and region assignments.
+- `region_contact_maps.npz`: mean raw contact maps for all regions.
+- `run_metadata.json`: settings, dependency versions, input hashes, alignment
+  status and preprocessing counts.
+- Matched mode only: `matched_trace_overlap.csv` (same-direction trace
+  overlap and Jaccard indices) and `matched_region_patterns.csv` (same-direction
+  region-pair overlap and Pearson correlation of contact patterns after
+  subtracting the pooled mean contact map).
 
-The embeddings have independent coordinate systems, so raw and CFM UMAP positions are not compared directly. The meaningful comparisons are the extent and direction of differential occupancy, matched trace overlap, and contact-pattern agreement. This is a descriptive structural comparison, not a significance test or validation on independent samples; resampling allele traces is not resampling biological replicates. The result on real pancreas data must be inspected before drawing a conclusion for the reviewer.
+Raw and CFM UMAP embeddings have independent coordinate systems, so raw
+positions cannot be directly compared with CFM positions. Compare occupancy,
+contact patterns and (when paired files are available) trace-level overlap.
+This is a descriptive structural comparison, not a significance test or
+validation on independent samples; resampling allele traces is not resampling
+biological replicates. Inspect real pancreas results before drawing conclusions.
+
+No source data or generated results are stored in Git.
+
+Input-format regression tests can be run with:
+
+```bash
+uv run --locked python -m unittest test_input_formats
+```

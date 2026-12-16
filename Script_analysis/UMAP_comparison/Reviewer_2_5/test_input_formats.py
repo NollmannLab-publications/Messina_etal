@@ -1,0 +1,67 @@
+"""Input regression tests (uv run --locked python -m unittest test_input_formats)."""
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from reviewer_2_5_umap import POPULATIONS, load_contacts, load_population, scan_contacts
+
+
+class InputFormatsTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temp.name)
+        self.population = POPULATIONS[0]
+        self.path = self.directory / f"contact_{self.population}_50p.npy"
+        self.upper = np.triu_indices(25, 1)
+        self.vectors = np.zeros((6, 300))
+        self.vectors[1:, 0] = 1
+        self.vectors[2, 4] = np.nan
+        self.maps = np.zeros((6, 25, 25))
+        self.maps[:, self.upper[0], self.upper[1]] = self.vectors
+        self.maps[:, self.upper[1], self.upper[0]] = self.vectors
+        self.maps[:, np.arange(25), np.arange(25)] = 1
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_square_and_condensed_agree(self):
+        np.save(self.path, self.maps)
+        summary, square, rows = scan_contacts(self.path, materialize=True)
+        self.assertEqual(summary["n_pairs"], 300)
+        self.assertEqual(summary["nan_values"], 1)
+        self.assertEqual(summary["zero_contact_rows"], 1)
+        np.testing.assert_array_equal(rows, np.arange(1, 6))
+        np.save(self.path, self.vectors)
+        _, condensed, _ = scan_contacts(self.path, materialize=True)
+        np.testing.assert_array_equal(square, condensed)
+
+    def test_nonbinary_and_asymmetric_inputs_fail(self):
+        self.maps[1, 0, 1] = 2
+        np.save(self.path, self.maps)
+        summary, _, _ = scan_contacts(self.path)
+        self.assertFalse(summary["ready"])
+        self.assertEqual(summary["nonbinary_values"], 1)
+        self.assertEqual(summary["asymmetric_rows"], 1)
+        with self.assertRaises(ValueError):
+            scan_contacts(self.path, materialize=True)
+
+    def test_raw_without_decomposition_and_optional_id_alignment(self):
+        np.save(self.path, self.maps)
+        raw = load_contacts(self.directory, self.population)
+        np.testing.assert_array_equal(raw[2], np.arange(1, 6))
+        ids = np.array([f"trace_{i}" for i in range(6)])
+        np.save(self.directory / f"contact_{self.population}_trace_ids.npy", ids)
+        order = np.array([3, 5, 1, 2, 4])
+        weights = np.array([[.2, .8], [.3, .7], [.4, .6], [.5, .5], [.6, .4]])
+        np.save(self.directory / f"decomposition_{self.population}_50p.npy", weights)
+        np.save(self.directory / f"decomposition_{self.population}_trace_ids.npy", ids[order])
+        aligned, weight_rows, metadata = load_population(self.directory, self.population, False)
+        np.testing.assert_array_equal(ids[order][weight_rows], ids[1:])
+        np.testing.assert_array_equal(aligned, weights[weight_rows])
+        self.assertEqual(metadata["alignment"], "Verified by trace ID")
+
+
+if __name__ == "__main__":
+    unittest.main()
