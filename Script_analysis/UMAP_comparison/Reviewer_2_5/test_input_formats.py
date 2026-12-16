@@ -10,7 +10,7 @@ import pandas as pd
 from reviewer_2_5_umap import CELL_TYPES, POPULATIONS, file_hash, load_contacts, load_population, scan_contacts
 from diagnose_umap import collect_quality
 from reviewer_2_5_umap import match_coverage, validate_saved_rows
-from region_maps import summarize_region, save_region_atlas, load_saved_run
+from region_maps import summarize_region, save_region_atlas, load_saved_run, plot_atlas_page, positive_probability, colormap_name
 
 
 class InputFormatsTest(unittest.TestCase):
@@ -186,12 +186,36 @@ class InputFormatsTest(unittest.TestCase):
         np.testing.assert_array_equal(maps["Exocrine_minus_Beta"], [1,-.5,0])
         self.assertAlmostEqual(counts["Exocrine"][2], 1/np.sqrt(2))
         output = self.directory / "atlas"
-        save_region_atlas(contacts, frame, output)
+        save_region_atlas(contacts, frame, output, contact_vmax=.3, difference_vmax=.2, map_shape="triangle")
         with np.load(output / "region_contact_maps_by_condition.npz") as arrays:
             self.assertEqual(len(arrays.files),8)
             self.assertTrue(np.isnan(arrays["Raw_contacts_-1_Exocrine"][0,1]))
         summary = pd.read_csv(output / "region_contact_maps_by_condition.csv")
         self.assertEqual(len(summary),6)
+        self.assertTrue((output / "region_maps_Raw_contacts_page01.svg").exists())
+        self.assertTrue((output / "ensemble_contact_maps.pdf").exists())
+        config = json.loads((output / "region_plot_settings.json").read_text())
+        self.assertEqual(config["contact_vmax"], .3)
+        self.assertEqual(config["difference_vmax"], .2)
+        with np.load(output / "ensemble_contact_maps.npz") as ensemble:
+            np.testing.assert_array_equal(ensemble["Pooled"][np.triu_indices(3,1)], contacts.mean(axis=0))
+        with np.load(output / "region_contact_maps_by_condition.npz") as arrays:
+            np.testing.assert_array_equal(arrays["Raw_contacts_1_Exocrine"][np.triu_indices(3,1)], [1,.5,0])
+        import matplotlib.pyplot as plt
+        fig = plot_atlas_page([1], {1: (maps, counts)}, "Test",
+                              {"Exocrine":2,"Beta":3}, contact_vmax=.3,
+                              difference_vmax=.2, contact_cmap="RdBu_r")
+        # Actual image norms and colorbars agree, even when values exceed the limits.
+        self.assertEqual(fig.axes[0].images[0].get_clim(), (0,.3))
+        self.assertEqual(fig.axes[3].images[0].get_clim(), (-.2,.2))
+        self.assertEqual(fig.axes[0].images[0].get_cmap().name, "RdBu_r")
+        plt.close(fig)
+        for bad in ("0", "-1", "nan", "inf", "1.1"):
+            import argparse
+            with self.assertRaises(argparse.ArgumentTypeError):
+                positive_probability(bad)
+        self.assertEqual(positive_probability(".5"),.5)
+        self.assertEqual(colormap_name("RdBu_r"),"RdBu_r")
         self.assertEqual(summary.query("region == -1 and cell_type == 'Exocrine'").n_alleles.iloc[0],0)
 
 

@@ -477,13 +477,12 @@ def describe_regions(groups, contacts, cell_types, representation):
     return records, maps
 
 
-def save_comparison(results, contacts, frame, output):
+def save_comparison(results, contacts, frame, output, *, contact_vmax=.6, contact_cmap="RdBu_r"):
     rows, comparisons, map_outputs = [], [], {}
     maps_by_representation = {}
     figure, axes = plt.subplots(len(results), 4, figsize=(12, 3.2 * len(results)),
                                squeeze=False, layout="constrained")
     vmax = max(0.01, *(np.abs(result[2]).max() for result in results.values()))
-    map_vmax = 0.01
     map_artists = []
     for row, (name, (xy, grid, mean, groups)) in enumerate(results.items()):
         records, maps = describe_regions(groups, contacts, frame.cell_type.to_numpy(), name)
@@ -511,8 +510,7 @@ def save_comparison(results, contacts, frame, output):
                 continue
             best = max(candidates, key=lambda r: sign * r["exocrine_minus_beta"])
             values = maps[best["region"]]
-            map_vmax = max(map_vmax, values.max())
-            image = ax.imshow(squareform(values), cmap="magma", vmin=0)
+            image = ax.imshow(squareform(values), cmap=contact_cmap, vmin=0, vmax=contact_vmax)
             center = xy[groups == best["region"]].mean(axis=0)
             axes[row, 1].text(*center, str(best["region"]), ha="center", va="center",
                               fontsize=8, bbox=dict(facecolor="white", alpha=.8, edgecolor="none"))
@@ -524,10 +522,9 @@ def save_comparison(results, contacts, frame, output):
         ax.set_title(title, fontsize=11)
     axes[0, 0].legend(markerscale=5, frameon=False, loc="best")
     figure.colorbar(im, ax=axes[:, 1], label="log₁₀(exocrine / beta)", shrink=.65)
-    for image in map_artists:
-        image.set_clim(0, map_vmax)
     if map_artists:
-        figure.colorbar(map_artists[0], ax=axes[:, 2:], label="Mean binary contact", shrink=.65)
+        figure.colorbar(map_artists[0], ax=axes[:, 2:], label="Mean binary contact", shrink=.65,
+                        extend="max" if contact_vmax < 1 else "neither")
     for ext in ("pdf", "svg", "png"):
         suffix = "matched" if len(results) == 2 else "raw"
         figure.savefig(output / f"reviewer_2_5_{suffix}_umap.{ext}", dpi=240)
@@ -631,6 +628,8 @@ def main():
                         help="Apply the shifted-grid cutoff to absolute log-ratios")
     add_input_options(parser)
     add_filter_options(parser)
+    from region_maps import add_plot_options, plot_options, save_region_atlas
+    add_plot_options(parser)
     args = parser.parse_args()
     conversion = {**input_options(parser, args), **filter_options(parser, args)}
     config = load_config(args.config)
@@ -678,9 +677,9 @@ def main():
                                        symmetric_filter=args.symmetric_filter,
                                        min_ratio=config["min_ratio"]))
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    save_comparison(results, contacts, frame, args.output_dir)
-    from region_maps import save_region_atlas
-    save_region_atlas(contacts, frame, args.output_dir, config["grid_size"])
+    save_comparison(results, contacts, frame, args.output_dir,
+                    contact_vmax=args.contact_vmax, contact_cmap=args.contact_cmap)
+    save_region_atlas(contacts, frame, args.output_dir, config["grid_size"], **plot_options(args))
     if match_table is not None:
         match_table.to_csv(args.output_dir / "coverage_matching.csv", index=False)
     metadata = dict(mode=args.mode, config=config, symmetric_filter=args.symmetric_filter,

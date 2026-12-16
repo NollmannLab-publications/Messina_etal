@@ -247,7 +247,9 @@ paired mode, `region_atlas_3DTopic_weights.pdf`). The first page shows the
 labeled connected grid regions and assigned allele points. For **every** region,
 the remaining pages show the exocrine, beta, pooled, and exocrine-minus-beta
 mean contact maps, with allele counts and population fractions. All mean maps
-use the same 0–1 scale; difference maps use a symmetric -1–1 scale. A map
+use the same 0–0.6 scale by default (blue low, red high, `RdBu_r`);
+difference maps use a symmetric -0.5–0.5 scale (blue beta-favored, red
+exocrine-favored). These limits are visualization only. A map
 without any alleles for a condition is undefined, not zero. Missing pairs
 retain the original zero encoding, so these means are over all selected
 alleles, not just observed pairs.
@@ -268,6 +270,37 @@ among distinct alleles) and `region_contact_maps_by_condition.npz` (the actual
 symmetric matrices). The mean pairwise cosine is a descriptive structural
 coherence metric, not a direct estimate of the number of underlying CFMs.
 Compare patterns and within-region coherence on matched allele selections.
+
+### Manuscript-ready visualization
+
+The following options work in both `region_maps.py` and
+`reviewer_2_5_umap.py` (the latter also applies the mean color settings to its
+summary contact maps). They do not change frequencies, clustering or
+occupancy. For example, render the existing min=5 run with a 0–0.3 mean
+scale, a ±0.5 difference scale, and triangular maps:
+
+```bash
+uv run --locked region_maps.py --input-dir "$DATA" \
+    --run-dir "$DATA/results/raw_100nm_qc_min5" \
+    --output-dir "$DATA/results/raw_100nm_qc_min5_manuscript" \
+    --contact-vmax 0.3 --difference-vmax 0.5 \
+    --contact-cmap RdBu_r --difference-cmap RdBu_r --map-shape triangle
+```
+
+All pages share the selected limits; the colorbar extensions denote possible
+saturation, not rescaling of the saved data. For subtler differences try
+`--difference-vmax 0.2`. Use the same limits when comparing min=1 and min=5.
+The default geometry is square. The optional triangle uses the strict upper
+triangle, with 1-based barcode indices; it does not include locus-specific
+CTCF/gene annotations. Individual pages are also exported in PDF, SVG and
+300-dpi PNG. The exact options are recorded in `region_plot_settings.json`.
+
+`ensemble_contact_maps.{pdf,svg,png,npz}` shows the all-selected-allele
+exocrine, beta, pooled and difference maps at the same scales. The per-region
+CSV includes `ensemble_map_pearson`, the correlation of each mean map with
+its corresponding ensemble mean over unique off-diagonal pairs. This is
+descriptive: genomic distance effects and inclusion of the region in the
+ensemble can increase correlation. It is not a direct measure of motif mixing.
 
 ## Coverage-matched control
 

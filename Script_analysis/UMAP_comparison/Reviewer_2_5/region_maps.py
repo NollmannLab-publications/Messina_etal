@@ -10,9 +10,61 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.colors import Normalize, TwoSlopeNorm, ListedColormap, BoundaryNorm
 from matplotlib.cm import ScalarMappable
+from matplotlib.collections import PolyCollection
 import numpy as np
 import pandas as pd
 from scipy.spatial.distance import squareform
+
+
+def positive_probability(value):
+    """Argparse validator for finite, positive probability-scale limits."""
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected a number in (0, 1]") from exc
+    if not 0 < number <= 1:
+        raise argparse.ArgumentTypeError("expected a finite number in (0, 1]")
+    return number
+
+
+def colormap_name(value):
+    if value not in matplotlib.colormaps:
+        raise argparse.ArgumentTypeError(f"unknown Matplotlib colormap: {value}")
+    return value
+
+
+def add_plot_options(parser):
+    parser.add_argument("--contact-vmax", type=positive_probability, default=.6,
+                        help="Upper color limit for all mean contact maps (default 0.6)")
+    parser.add_argument("--difference-vmax", type=positive_probability, default=.5,
+                        help="Symmetric absolute color limit for exo-beta maps (default 0.5)")
+    parser.add_argument("--contact-cmap", type=colormap_name, default="RdBu_r",
+                        help="Mean-map colormap (default RdBu_r: blue low, red high)")
+    parser.add_argument("--difference-cmap", type=colormap_name, default="RdBu_r",
+                        help="Difference-map colormap (default RdBu_r: blue negative, red positive)")
+    parser.add_argument("--map-shape", choices=("square", "triangle"), default="square",
+                        help="Atlas map geometry (triangle matches Fig. 4h-i orientation)")
+
+
+def plot_options(args):
+    return {key: getattr(args, key) for key in
+            ("contact_vmax", "difference_vmax", "contact_cmap", "difference_cmap", "map_shape")}
+
+
+def draw_contact_map(ax, values, cmap, norm, map_shape):
+    """Plot unmodified frequencies, as a square or a rotated upper triangle."""
+    matrix = squareform(values)
+    n = len(matrix)
+    if map_shape == "square":
+        return ax.imshow(matrix, cmap=cmap, norm=norm, interpolation="none")
+    i, j = np.triu_indices(n, 1)
+    centers = np.column_stack(((i+j)/2+1, (j-i)/2))
+    offsets = np.array([[-.5, 0], [0, -.5], [.5, 0], [0, .5]])
+    artist = PolyCollection(centers[:,None,:]+offsets[None,:,:], array=values,
+                            cmap=cmap, norm=norm, edgecolors="none", antialiased=False)
+    ax.add_collection(artist)
+    ax.set(xlim=(.5, n+.5), ylim=(0,n/2), aspect="equal")
+    return artist
 
 
 def mean_pairwise_cosine(vectors):
@@ -91,11 +143,13 @@ def cluster_overview(frame, name, grid_size):
     return fig
 
 
-def plot_atlas_page(regions, saved, name, population_sizes):
-    fig, axes = plt.subplots(len(regions), 4, figsize=(11, 2.45*len(regions)+.5),
+def plot_atlas_page(regions, saved, name, population_sizes, *, contact_vmax=.6,
+                    difference_vmax=.5, contact_cmap="RdBu_r",
+                    difference_cmap="RdBu_r", map_shape="square"):
+    fig, axes = plt.subplots(len(regions), 4, figsize=(11, (1.7 if map_shape == "triangle" else 2.45)*len(regions)+.5),
                              squeeze=False, layout="constrained")
-    mean_norm = Normalize(0, 1)
-    diff_norm = TwoSlopeNorm(vmin=-1, vcenter=0, vmax=1)
+    mean_norm = Normalize(0, contact_vmax, clip=True)
+    diff_norm = TwoSlopeNorm(vmin=-difference_vmax, vcenter=0, vmax=difference_vmax)
     kinds = ("Exocrine", "Beta", "Pooled", "Exocrine_minus_Beta")
     for row, rid in enumerate(regions):
         maps, counts = saved[rid]
@@ -105,29 +159,41 @@ def plot_atlas_page(regions, saved, name, population_sizes):
             ax = axes[row, col]
             values = maps[kind]
             if np.isfinite(values).any():
-                ax.imshow(squareform(values), cmap="RdBu_r" if col == 3 else "Blues",
-                          norm=diff_norm if col == 3 else mean_norm, interpolation="none")
+                draw_contact_map(ax, values, difference_cmap if col == 3 else contact_cmap,
+                                 diff_norm if col == 3 else mean_norm, map_shape)
             else:
                 ax.text(.5, .5, "No alleles" if col != 3 else "Not estimable",
                         transform=ax.transAxes, ha="center", va="center")
             ax.set(xticks=[], yticks=[], aspect="equal")
+            if map_shape == "triangle":
+                for spine in ax.spines.values():
+                    spine.set_visible(False)
+                if np.isfinite(values).any():
+                    n_barcodes = len(squareform(values))
+                    ax.set_xticks(sorted(set([1, *range(5, n_barcodes+1, 5), n_barcodes])))
+                    ax.tick_params(axis="x", labelsize=6, length=2, pad=1)
             if col < 3:
                 ax.set_title(f"{kind} · n={counts[kind][0]:,}", fontsize=9)
             else:
                 ax.set_title("Exocrine − beta", fontsize=9)
             if col == 0:
-                enrichment = "Exo" if rid > 0 else "Beta"
-                ax.set_ylabel(f"Region {rid} ({enrichment})\nExo {exo_frac:.1%} · Beta {beta_frac:.1%}",
-                              fontsize=9, color="#b54036" if rid > 0 else "#3267a1")
-    fig.suptitle(f"{name.replace('_',' ')} · mean contact frequency by differential region", fontsize=12)
-    fig.colorbar(ScalarMappable(norm=mean_norm,cmap="Blues"), ax=axes[:,:3],
-                 label="Mean binary contact", shrink=.65)
-    fig.colorbar(ScalarMappable(norm=diff_norm,cmap="RdBu_r"), ax=axes[:,3],
-                 label="Exo − beta", shrink=.65)
+                if rid is None:
+                    ax.set_ylabel("All selected alleles", fontsize=9)
+                else:
+                    enrichment = "Exo" if rid > 0 else "Beta"
+                    ax.set_ylabel(f"Region {rid} ({enrichment})\nExo {exo_frac:.1%} · Beta {beta_frac:.1%}",
+                                  fontsize=9, color="#b54036" if rid > 0 else "#3267a1")
+    fig.suptitle(f"{name.replace('_',' ')} · mean contact frequency", fontsize=12)
+    fig.colorbar(ScalarMappable(norm=mean_norm,cmap=contact_cmap), ax=axes[:,:3],
+                 label="Mean binary contact", shrink=.85, extend="max" if contact_vmax < 1 else "neither")
+    fig.colorbar(ScalarMappable(norm=diff_norm,cmap=difference_cmap), ax=axes[:,3],
+                 label="Exo − beta", shrink=.85, extend="both" if difference_vmax < 1 else "neither")
     return fig
 
 
-def save_region_atlas(contacts, frame, output, grid_size=15):
+def save_region_atlas(contacts, frame, output, grid_size=15, *, contact_vmax=.6,
+                      difference_vmax=.5, contact_cmap="RdBu_r",
+                      difference_cmap="RdBu_r", map_shape="square"):
     """Export all signed regions, separate condition means, and descriptive coherence."""
     names = [col[:-7] for col in frame.columns if col.endswith("_region")
              and f"{col[:-7]}_umap1" in frame and f"{col[:-7]}_umap2" in frame]
@@ -135,6 +201,23 @@ def save_region_atlas(contacts, frame, output, grid_size=15):
     output.mkdir(parents=True, exist_ok=True)
     records, array_maps = [], {}
     population_sizes = frame.cell_type.value_counts().to_dict()
+    settings = dict(contact_vmax=contact_vmax, difference_vmax=difference_vmax,
+                    contact_cmap=contact_cmap, difference_cmap=difference_cmap, map_shape=map_shape)
+    (output / "region_plot_settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+    # Provide an ensemble reference with identical scales; no additional filtering.
+    ref_maps, ref_counts = {}, {}
+    for kind in ("Exocrine", "Beta", "Pooled"):
+        vectors = contacts if kind == "Pooled" else contacts[frame.cell_type.to_numpy() == kind]
+        ref_maps[kind] = vectors.mean(axis=0)
+        ref_counts[kind] = (len(vectors), float(ref_maps[kind].sum()), np.nan)
+    ref_maps["Exocrine_minus_Beta"] = ref_maps["Exocrine"] - ref_maps["Beta"]
+    fig = plot_atlas_page([None], {None: (ref_maps, ref_counts)}, "Ensemble reference",
+                          population_sizes, **settings)
+    for ext in ("pdf", "svg", "png"):
+        fig.savefig(output / f"ensemble_contact_maps.{ext}", dpi=300)
+    plt.close(fig)
+    np.savez_compressed(output / "ensemble_contact_maps.npz",
+                        **{kind: squareform(values) for kind, values in ref_maps.items()})
     for name in names:
         column = f"{name}_region"
         regions = sorted(frame.loc[frame[column] != 0,column].unique(),
@@ -153,7 +236,8 @@ def save_region_atlas(contacts, frame, output, grid_size=15):
                     exocrine_minus_beta_fraction=(counts["Exocrine"][0]/population_sizes["Exocrine"]
                                                  - counts["Beta"][0]/population_sizes["Beta"]),
                     mean_pairwise_cosine=coherence,
-                    exocrine_beta_map_pearson=pearson(maps["Exocrine"], maps["Beta"])))
+                    exocrine_beta_map_pearson=pearson(maps["Exocrine"], maps["Beta"]),
+                    ensemble_map_pearson=pearson(maps[kind], ref_maps[kind])))
         with PdfPages(output / f"region_atlas_{name}.pdf") as pdf:
             overview = cluster_overview(frame, name, grid_size)
             pdf.savefig(overview, dpi=240)
@@ -162,12 +246,13 @@ def save_region_atlas(contacts, frame, output, grid_size=15):
             plt.close(overview)
             # Paginate instead of producing one unwieldy figure for many regions.
             for start in range(0, len(regions), 4):
-                fig = plot_atlas_page(regions[start:start+4], saved, name, population_sizes)
+                fig = plot_atlas_page(regions[start:start+4], saved, name, population_sizes, **settings)
                 pdf.savefig(fig, dpi=240)
-                fig.savefig(output / f"region_maps_{name}_page{start//4+1:02d}.png", dpi=240)
+                for ext in ("png", "pdf", "svg"):
+                    fig.savefig(output / f"region_maps_{name}_page{start//4+1:02d}.{ext}", dpi=300)
                 plt.close(fig)
     columns = ["representation","region","enrichment","cell_type","n_alleles",
-               "population_fraction","mean_contacts","exocrine_minus_beta_fraction","mean_pairwise_cosine","exocrine_beta_map_pearson"]
+               "population_fraction","mean_contacts","exocrine_minus_beta_fraction","mean_pairwise_cosine","exocrine_beta_map_pearson","ensemble_map_pearson"]
     pd.DataFrame(records, columns=columns).to_csv(output / "region_contact_maps_by_condition.csv", index=False)
     np.savez_compressed(output / "region_contact_maps_by_condition.npz", **array_maps)
 
@@ -205,10 +290,11 @@ def main():
     parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    add_plot_options(parser)
     args = parser.parse_args()
     contacts, frame = load_saved_run(args.input_dir, args.run_dir)
     metadata = json.loads((args.run_dir / "run_metadata.json").read_text())
-    save_region_atlas(contacts, frame, args.output_dir, metadata["config"]["grid_size"])
+    save_region_atlas(contacts, frame, args.output_dir, metadata["config"]["grid_size"], **plot_options(args))
     print(f"Regional maps saved in {args.output_dir.resolve()}")
 
 
