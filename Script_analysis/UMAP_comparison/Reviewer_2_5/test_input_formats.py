@@ -47,6 +47,39 @@ class InputFormatsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             scan_contacts(self.path, materialize=True)
 
+    def test_distance_units_threshold_and_upper_triangle(self):
+        distances = np.where(self.maps == 1, .05, .5)
+        distances[np.isnan(self.maps)] = np.nan
+        # The inclusive threshold, zero-distance rule and asymmetric lower
+        # triangle should reproduce the original strict-upper conversion.
+        distances[1, 0, 1] = .1
+        distances[1, 1, 0] = .12
+        distances[2, 0, 2] = 0
+        distances[2, 2, 0] = 0
+        np.save(self.path, distances)
+        stats, binary_um, rows = scan_contacts(
+            self.path, materialize=True, input_kind="distances", distance_unit="um")
+        self.assertTrue(stats["ready"])
+        self.assertEqual(stats["contact_threshold_input_units"], .1)
+        self.assertEqual(stats["contact_disagreement_rows"], 1)
+        self.assertEqual(stats["nan_values"], 1)
+        np.testing.assert_array_equal(rows, np.arange(1, 6))
+        self.assertEqual(binary_um[0, 0], 1)
+        self.assertEqual(binary_um[1, 1], 0)
+        np.save(self.path, distances * 1000)
+        stats_nm, binary_nm, rows_nm = scan_contacts(
+            self.path, materialize=True, input_kind="distances", distance_unit="nm")
+        self.assertEqual(stats_nm["contact_threshold_input_units"], 100)
+        np.testing.assert_array_equal(binary_um, binary_nm)
+        np.testing.assert_array_equal(rows, rows_nm)
+        with self.assertRaises(ValueError):
+            scan_contacts(self.path, materialize=True, input_kind="distances")
+        distances[1, 0, 1] = -1
+        np.save(self.path, distances)
+        with self.assertRaises(ValueError):
+            scan_contacts(self.path, materialize=True, input_kind="distances",
+                          distance_unit="um")
+
     def test_raw_without_decomposition_and_optional_id_alignment(self):
         np.save(self.path, self.maps)
         raw = load_contacts(self.directory, self.population)

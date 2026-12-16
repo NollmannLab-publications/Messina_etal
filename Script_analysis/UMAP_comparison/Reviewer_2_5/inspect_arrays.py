@@ -6,12 +6,13 @@ from pathlib import Path
 
 import numpy as np
 
-from reviewer_2_5_umap import POPULATIONS, load_population, scan_contacts
+from reviewer_2_5_umap import (POPULATIONS, add_input_options, input_options,
+                               load_population, scan_contacts)
 
 
-def summarize(path, kind):
+def summarize(path, kind, **conversion):
     if kind == "contact":
-        return scan_contacts(path)[0]
+        return scan_contacts(path, **conversion)[0]
     data = np.load(path, mmap_mode="r", allow_pickle=False)
     info = {"shape": list(data.shape), "dtype": str(data.dtype), "size_bytes": path.stat().st_size}
     if data.ndim != 2 or not np.issubdtype(data.dtype, np.number) and data.dtype != bool:
@@ -41,7 +42,9 @@ def main():
     parser.add_argument("--output", type=Path, help="Optional JSON report path")
     parser.add_argument("--mode", choices=("raw", "matched"), default="raw")
     parser.add_argument("--assume-matched-order", action="store_true")
+    add_input_options(parser)
     args = parser.parse_args()
+    conversion = input_options(parser, args)
     report = {}
     kinds = ("contact", "decomposition") if args.mode == "matched" else ("contact",)
     for population in POPULATIONS:
@@ -50,7 +53,7 @@ def main():
             path = args.input_dir / f"{kind}_{population}_50p.npy"
             if path.exists():
                 try:
-                    entry[kind] = summarize(path, kind)
+                    entry[kind] = summarize(path, kind, **conversion)
                 except (ValueError, OSError, TypeError) as error:
                     entry[kind] = {"error": str(error)}
             else:
@@ -58,7 +61,7 @@ def main():
         if args.mode == "matched":
             try:
                 weights, _, meta = load_population(
-                    args.input_dir, population, args.assume_matched_order)
+                    args.input_dir, population, args.assume_matched_order, **conversion)
                 entry["alignment"] = meta["alignment"]
                 entry["n_traces"] = len(weights)
             except (ValueError, OSError, TypeError) as error:

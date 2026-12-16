@@ -29,7 +29,7 @@ DATA="$HOME/Documents/ChatGPT/mouseHiM_paper"
 uv run --locked inspect_arrays.py --input-dir "$DATA" --output results/input_diagnostics.json
 ```
 
-Only these two files are required in the default mode:
+Only these two files are required in raw mode (they may contain either binary contacts or pairwise distances):
 
 | Population | Raw contact maps |
 | --- | --- |
@@ -41,9 +41,8 @@ condensed arrays (alleles × barcode pairs) are supported. The program extracts
 the strict upper triangle of a square array (300 features for 25 barcodes),
 in the same order as the repository's `him_map_2d_to_1d` and SciPy
 `squareform`. The diagonal is omitted; symmetric maps are required.
-Finite off-diagonal entries must be binary (0/1) using the existing contact
-definition (100 nm in the revision settings); the script does not infer a
-distance threshold or binarize arbitrary distance values. Missing pairs
+For binary contact input (the default), finite off-diagonal entries must be
+binary (0/1). For distance input use the explicit conversion described below. Missing pairs
 (NaN) are encoded as zero, as in the repository's `pwd_to_contact`. Infinities
 and nonbinary values are rejected.
 
@@ -59,7 +58,34 @@ a strict comparison and verify that the input counts agree with the original
 analysis. If zero encodes missing, mean contact maps are not corrected for
 missing-pair availability.
 
-## Run the raw-only analysis
+## Pairwise distance input
+
+Some exports named `contact_*.npy` actually contain continuous pairwise
+distances. Use explicit distance mode, and **confirm the units from the
+original data export** rather than inferring them from the value range.
+For example, for distances in micrometers:
+
+```bash
+uv run --locked inspect_arrays.py --input-dir "$DATA" \
+    --input-kind distances --distance-unit um --contact-threshold-nm 100
+
+uv run --locked reviewer_2_5_umap.py --input-dir "$DATA" \
+    --input-kind distances --distance-unit um --contact-threshold-nm 100 \
+    --output-dir results/raw_100nm
+```
+
+For distances in nanometers use `--distance-unit nm` instead. The contact
+definition follows the original `pwd_to_contact`: positive distances at or
+below 100 nm (0.1 micrometers) become 1; larger distances, zeros and NaNs
+become 0. No continuous distances are passed to UMAP in this mode. The strict
+upper triangle is used as in the repository's `him_map_2d_to_1d`. Small
+upper/lower differences are reported, including the number of discrepancies
+that change binary contact assignment. No symmetrization or averaging is
+applied. Negative or infinite values are rejected. The conversion settings
+and exclusion counts are recorded in the run metadata and embedding cache key.
+The original files are read-only.
+
+## Run the raw-only analysis (binary inputs)
 
 ```bash
 uv run --locked reviewer_2_5_umap.py \
@@ -111,7 +137,7 @@ uv run --locked reviewer_2_5_umap.py --mode matched \
     --input-dir "$DATA" --output-dir results/matched
 ```
 
-Use the same raw inputs as the raw-only run to reuse its embedding cache.
+For distance inputs, pass the same explicit distance conversion flags in both commands. Use the same raw inputs as the raw-only run to reuse its embedding cache.
 The matched run also checks normalized nonnegative finite weights and
 compatible CFM counts.
 

@@ -5,7 +5,9 @@ Requires numpy, scipy, matplotlib, pandas, and umap-learn. Example:
     python reviewer_2_5_umap.py --input-dir /path/to/arrays --output-dir reviewer_2_5
 
 Raw mode needs only contact_<population>_50p.npy (square matrices or condensed
-vectors). Use --mode matched to also load decomposition_<population>_50p.npy.
+vectors). For distance arrays, pass --input-kind distances --distance-unit um
+(or nm) --contact-threshold-nm 100.
+Use --mode matched to also load decomposition_<population>_50p.npy.
 For matched mode optionally add both
 contact_<population>_trace_ids.npy and decomposition_<population>_trace_ids.npy
 (1-D strings or integers) for each population. If row correspondence is
@@ -39,12 +41,50 @@ SETTINGS = dict(metric="cosine", min_dist=0.3, n_neighbors=50,
                 n_components=2, random_state=25, n_jobs=1)
 
 
-def scan_contacts(path, materialize=False):
-    """Inspect condensed vectors or trace-by-square contact matrices in chunks.
+def add_input_options(parser):
+    parser.add_argument("--input-kind", choices=("contacts", "distances"), default="contacts",
+                        help="Binary contact arrays (default) or pairwise distance arrays")
+    parser.add_argument("--distance-unit", choices=("um", "nm"),
+                        help="Required for distance inputs: micrometers (um) or nanometers (nm)")
+    parser.add_argument("--contact-threshold-nm", type=float, default=100.0,
+                        help="Distance-to-contact threshold in nanometers (default: 100)")
 
-    The repository's Hi-M preprocessing converts missing pairs to zero and
-    flattens the strict upper triangle. Nonbinary data are not thresholded here.
+
+def input_options(parser, args):
+    if args.input_kind == "distances" and args.distance_unit is None:
+        parser.error("--distance-unit um or nm is required for distance inputs")
+    if args.input_kind == "contacts" and args.distance_unit is not None:
+        parser.error("--distance-unit is only valid with --input-kind distances")
+    if not np.isfinite(args.contact_threshold_nm) or args.contact_threshold_nm <= 0:
+        parser.error("--contact-threshold-nm must be positive and finite")
+    return dict(input_kind=args.input_kind, distance_unit=args.distance_unit,
+                contact_threshold_nm=args.contact_threshold_nm)
+
+
+def scan_contacts(path, materialize=False, input_kind="contacts", distance_unit=None,
+                  contact_threshold_nm=100.0):
+    """Inspect or prepare contact vectors from binary or explicit-unit distance maps.
+
+    Follow the source preprocessing: positive distances at or below threshold
+    are contacts, NaN and zero are not; retain the strict upper triangle.
     """
+    if input_kind not in ("contacts", "distances"):
+        raise ValueError(f"Unknown input kind: {input_kind}")
+    distances = input_kind == "distances"
+    if distances:
+        if distance_unit not in ("um", "nm"):
+            raise ValueError("Specify distance_unit='um' or 'nm' for distance arrays")
+        if not np.isfinite(contact_threshold_nm) or contact_threshold_nm <= 0:
+            raise ValueError("Contact threshold must be positive and finite")
+        threshold = contact_threshold_nm / (1000 if distance_unit == "um" else 1)
+    else:
+        threshold = None
+
+    def contact_mask(block):
+        if distances:
+            return np.isfinite(block) & (block > 0) & (block <= threshold)
+        return block == 1
+
     data = np.load(path, mmap_mode="r", allow_pickle=False)
     info = dict(shape=list(data.shape), dtype=str(data.dtype),
                 size_bytes=path.stat().st_size)
@@ -66,7 +106,10 @@ def scan_contacts(path, materialize=False):
         raise ValueError(f"{path.name}: expected (alleles, barcodes, barcodes) or (alleles, pairs)")
     vectors = np.empty((len(data), pairs), dtype=np.uint8) if materialize else None
     counts = np.zeros(len(data), dtype=np.int32)
-    nan_values = inf_values = nonbinary = asymmetric = 0
+    nan_values = inf_values = nonbinary = asymmetric = negative = 0
+    contact_disagreement_rows = contact_disagreement_pairs = 0
+    missing_asymmetric_rows = zero_values = 0
+    lower_invalid_rows = 0
     finite_min, finite_max = np.inf, -np.inf
     for start in range(0, len(data), 4096):
         end = min(start + 4096, len(data))
@@ -76,43 +119,66 @@ def scan_contacts(path, materialize=False):
         else:
             block = part[:, upper[0], upper[1]]
             lower = part[:, upper[1], upper[0]]
-            # NaN and zero both encode an absent contact in the source workflow.
+            # Compare exactly as in the original diagnostic, and separately
+            # evaluate whether differences affect the derived binary contacts.
             asymmetric += int(np.any(
                 np.where(np.isnan(block), 0, block) != np.where(np.isnan(lower), 0, lower),
                 axis=1).sum())
+            missing_asymmetric_rows += int(np.any(
+                np.isnan(block) != np.isnan(lower), axis=1).sum())
+            lower_invalid_rows += int(np.any(
+                np.isinf(lower) | (np.isfinite(lower) & (lower < 0)), axis=1).sum())
+            disagreement = contact_mask(block) != contact_mask(lower)
+            contact_disagreement_rows += int(np.any(disagreement, axis=1).sum())
+            contact_disagreement_pairs += int(disagreement.sum())
         finite = np.isfinite(block)
         nan_values += int(np.isnan(block).sum())
         inf_values += int(np.isinf(block).sum())
+        negative += int((finite & (block < 0)).sum())
+        zero_values += int((finite & (block == 0)).sum())
         nonbinary += int((finite & (block != 0) & (block != 1)).sum())
         if finite.any():
             finite_min = min(finite_min, float(block[finite].min()))
             finite_max = max(finite_max, float(block[finite].max()))
-        is_contact = block == 1
+        is_contact = contact_mask(block)
         counts[start:end] = is_contact.sum(axis=1)
         if materialize:
             vectors[start:end] = is_contact
     fractions = counts / pairs
     kept = np.flatnonzero(counts > 0)
     problems = []
-    if nonbinary:
-        problems.append("finite off-diagonal values other than 0/1; verify these are binary contacts, not distances")
+    if nonbinary and not distances:
+        problems.append("finite off-diagonal values other than 0/1; if these are distances, use --input-kind distances and specify --distance-unit")
     if inf_values:
         problems.append("infinite off-diagonal values")
-    if asymmetric:
+    if negative or lower_invalid_rows:
+        problems.append("negative distances/contacts or infinite values in lower triangle")
+    if asymmetric and not distances:
         problems.append("asymmetric contact maps after missing pairs are encoded as zero")
     if len(kept) < 4:
         problems.append("fewer than four nonempty traces")
+    warnings = []
+    if distances and asymmetric:
+        warnings.append("Distance asymmetry detected; using strict upper triangle, as in original preprocessing. Inspect contact_disagreement_rows and contact_disagreement_pairs.")
     info.update(layout=layout, n_barcodes=barcodes, n_pairs=pairs,
+                input_kind=input_kind, distance_unit=distance_unit if distances else None,
+                contact_threshold_nm=contact_threshold_nm if distances else None,
+                contact_threshold_input_units=threshold,
                 n_input_traces=len(data), n_retained_traces=len(kept),
                 nan_values=nan_values, inf_values=inf_values,
                 nonbinary_values=nonbinary, asymmetric_rows=asymmetric,
+                negative_values=negative, zero_values=zero_values,
+                missing_asymmetric_rows=missing_asymmetric_rows,
+                contact_disagreement_rows=contact_disagreement_rows,
+                contact_disagreement_pairs=contact_disagreement_pairs,
+                lower_invalid_rows=lower_invalid_rows,
                 minimum=finite_min if np.isfinite(finite_min) else None,
                 maximum=finite_max if np.isfinite(finite_max) else None,
                 zero_contact_rows=int((counts == 0).sum()),
                 fraction_ge_0_4_rows=int((fractions >= .4).sum()),
                 contact_fraction_quantiles=np.quantile(fractions, [0,.25,.5,.75,1]).tolist()
                 if len(fractions) else None,
-                ready=not problems, problems=problems)
+                ready=not problems, problems=problems, warnings=warnings)
     if materialize:
         if problems:
             raise ValueError(f"{path.name}: " + "; ".join(problems) +
@@ -131,9 +197,9 @@ def read_trace_ids(path, size):
     return ids
 
 
-def load_contacts(directory, population):
+def load_contacts(directory, population, **conversion):
     path = directory / f"contact_{population}_50p.npy"
-    summary, contacts, contact_rows = scan_contacts(path, materialize=True)
+    summary, contacts, contact_rows = scan_contacts(path, materialize=True, **conversion)
     id_path = directory / f"contact_{population}_trace_ids.npy"
     ids = read_trace_ids(id_path, summary["n_input_traces"]) if id_path.exists() else None
     trace_ids = ids[contact_rows].to_numpy() if ids is not None else contact_rows.astype(str)
@@ -143,6 +209,12 @@ def load_contacts(directory, population):
     metadata = dict(population=population, alignment="Not required (raw contacts only)",
                     n_traces=len(contacts), contact_preprocessing=summary,
                     inputs=input_metadata)
+    if summary["input_kind"] == "distances":
+        print(f"{population}: converted distances ({summary['distance_unit']}) to binary "
+              f"contacts at {summary['contact_threshold_nm']:g} nm", flush=True)
+        for warning in summary["warnings"]:
+            print(f"{population}: {warning} "
+                  f"({summary['contact_disagreement_rows']} discordant contact rows)", flush=True)
     if summary["zero_contact_rows"]:
         print(f"{population}: excluded {summary['zero_contact_rows']:,} zero-contact traces "
               f"(cosine distance; original row indices retained)", flush=True)
@@ -152,10 +224,10 @@ def load_contacts(directory, population):
     return contacts, trace_ids, contact_rows, metadata, ids
 
 
-def load_population(directory, population, assume_order, raw=None):
+def load_population(directory, population, assume_order, raw=None, **conversion):
     """Optional paired analysis using trace IDs or documented common export order."""
     contacts, trace_ids, contact_rows, raw_meta, contact_ids = (
-        load_contacts(directory, population) if raw is None else raw)
+        load_contacts(directory, population, **conversion) if raw is None else raw)
     path = directory / f"decomposition_{population}_50p.npy"
     weights = np.load(path, mmap_mode="r", allow_pickle=False)
     if weights.ndim != 2 or weights.shape[1] < 2 or not np.isfinite(weights).all() or np.any(weights < 0):
@@ -429,13 +501,15 @@ def main():
     parser.add_argument("--half-samples", type=int, help="Override the configured resampling count")
     parser.add_argument("--symmetric-filter", action="store_true",
                         help="Apply the shifted-grid cutoff to absolute log-ratios")
+    add_input_options(parser)
     args = parser.parse_args()
+    conversion = input_options(parser, args)
     config = load_config(args.config)
     if args.half_samples is not None:
         config["half_samples"] = args.half_samples
     if config["half_samples"] < 2:
         parser.error("--half-samples must be at least 2")
-    raw_data = [load_contacts(args.input_dir, population) for population in POPULATIONS]
+    raw_data = [load_contacts(args.input_dir, population, **conversion) for population in POPULATIONS]
     if raw_data[0][0].shape[1] != raw_data[1][0].shape[1]:
         raise ValueError("The two populations must have identical barcode-pair counts")
     sizes = [len(data[0]) for data in raw_data]
