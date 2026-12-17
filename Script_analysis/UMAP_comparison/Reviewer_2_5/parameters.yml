@@ -1,0 +1,12 @@
+# Match the settings of UMAP_comparison/parameters.yml.
+# Input arrays are the already-filtered 100 nm contact maps (>50% detection).
+umap:
+  metric: cosine
+  min_dist: 0.3
+  n_neighbors: 50
+  n_components: 2
+  random_state: 25
+  n_jobs: 1
+grid_size: 15
+half_samples: 1000
+min_ratio: 0
